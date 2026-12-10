@@ -374,7 +374,7 @@ _TTS_SILENCE_THRESHOLD = 200
 _TTS_PRE_ROLL_MS = 10
 _TTS_CACHE_MAX_CHARS = 24
 _TTS_CACHE_MAX_ENTRIES = 32
-_PREWARM_PHRASES = ("On it.",)
+_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.")
 _TTS_PHRASE_CACHE: dict[tuple[str, str, str], bytes] = {}
 
 

@@ -146,7 +146,8 @@ def _parse_answers(questions: tuple[Question, ...], raw_answers: Any) -> tuple[A
             return f"Question {idx} does not allow free text. Choose from: {sorted(allowed)}."
         if not opts and not text:
             return f"Question {idx} needs an option or text answer."
-        parsed.append(Answer(options=opts, text=text))
+        # Models echo the chosen label into text too; PanCode would record "Subtract; Subtract".
+        parsed.append(Answer(options=opts, text="" if text.casefold() in {o.casefold() for o in opts} else text))
     return tuple(parsed)
 
 
@@ -333,7 +334,9 @@ class LineBridge:
         except LineError as exc:
             logger.warning("Opening brief failed: {}", exc)
             return
-        await self._speak(text, append_to_context=True)
+        # An open card was already spoken from the replay, and the brief would only repeat it.
+        if not (self.pending_questions or self.pending_approvals):
+            await self._speak(text, append_to_context=True)
 
     async def _handle_brief(self, params: FunctionCallParams) -> None:
         if not await self._check_open(params):

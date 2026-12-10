@@ -97,7 +97,7 @@ def _parse_question(raw: dict[str, Any]) -> Question:
 
 def _event(raw: dict[str, Any]) -> LineEvent | None:
     match raw.get("type"):
-        case "block" if raw["block"]["kind"] in RELAYED_BLOCKS:
+        case "block" if raw["block"]["kind"] in RELAYED_BLOCKS and raw["block"]["text"].strip():
             return Said(text=raw["block"]["text"], kind=raw["block"]["kind"])
         case "status":
             return Phase(raw["status"]["phase"])
