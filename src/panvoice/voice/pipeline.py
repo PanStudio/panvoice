@@ -21,7 +21,7 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from panvoice.line import Line
+from panvoice.line import Line, Manifest
 from panvoice.voice.bridge import LineBridge, build_system_prompt
 from panvoice.voice.latency import TurnLatencyObserver
 from panvoice.voice.services import (
@@ -35,13 +35,12 @@ from panvoice.voice.services import (
 AUDIO_IN_SAMPLE_RATE = 16000
 
 
-async def run_call(connection: SmallWebRTCConnection, line: Line) -> None:
-    """Run one voice call over SmallWebRTC until the peer disconnects."""
+async def run_call(connection: SmallWebRTCConnection, line: Line, manifest: Manifest) -> None:
+    """Run one voice call on an opened line over SmallWebRTC until the peer disconnects."""
     settings = VoiceSettings.from_env()
     bridge: LineBridge | None = None
 
     try:
-        manifest = await line.open()
         bridge = LineBridge(line, manifest)
 
         transport = SmallWebRTCTransport(

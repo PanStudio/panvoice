@@ -608,13 +608,24 @@ def create_app() -> FastAPI:
         except ImportError as exc:
             raise HTTPException(status_code=503, detail=f"voice engine unavailable: {exc}") from exc
 
+        # Open the line before answering, so a session that cannot take the call fails here with its reason
+        # instead of connecting the phone to a call with no one on it.
+        line = _make_line(target_session, _normalize_host(host), _pancode_bin())
+        try:
+            manifest = await line.open()
+        except (LineError, OSError) as exc:
+            await line.close()
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        call_lines.add(line)
+        connected = False
+
         async def on_connection(connection: SmallWebRTCConnection) -> None:
-            line = _make_line(target_session, _normalize_host(host), _pancode_bin())
-            call_lines.add(line)
+            nonlocal connected
+            connected = True
 
             async def _run() -> None:
                 try:
-                    await run_call(connection, line)
+                    await run_call(connection, line, manifest)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -635,6 +646,10 @@ def create_app() -> FastAPI:
             answer = await webrtc_handler.handle_web_request(req, on_connection)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            if not connected:
+                call_lines.discard(line)
+                await line.close()
         if answer is None:
             raise HTTPException(status_code=500, detail="failed to produce WebRTC answer")
         return answer
