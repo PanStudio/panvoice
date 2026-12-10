@@ -1,0 +1,91 @@
+"""panvoice: the command line.
+
+`panvoice sessions` lists callable PanCode sessions across hosts.
+`panvoice text <id>` opens a text thread on a session's line from this terminal:
+the same line a phone call or a push reply uses.
+"""
+
+import argparse
+import asyncio
+import sys
+
+from panvoice.line import ApprovalClosed, ApprovalOpened, Closed, LineError, Phase, Said, Target
+from panvoice.pancode import AttachLine, list_sessions, voice_approvable
+
+
+async def _sessions(hosts: list[str | None]) -> int:
+    results = await asyncio.gather(*(list_sessions(h) for h in hosts), return_exceptions=True)
+    for host, result in zip(hosts, results):
+        if isinstance(result, Exception):
+            print(f"{host or 'local'}: {result}", file=sys.stderr)
+            continue
+        for s in result:
+            print(f"{s['id']}  {s['host']:<10} {s['surface']:<5} {s['model'] or '-':<18} {s['cwd']}")
+    return 0
+
+
+async def _text(target: Target, role: str) -> int:
+    line = AttachLine(target, role=role)
+    try:
+        manifest = await line.open()
+    except LineError as e:
+        print(f"attach refused: {e}\nIn the session, run /attach {role} first.", file=sys.stderr)
+        return 1
+    print(f"on the line as {line.role}: {', '.join(sorted(manifest.capabilities)) or 'listen only'}", file=sys.stderr)
+    pending: list[str] = []
+
+    async def show() -> None:
+        async for event in line.events():
+            match event:
+                case Said(text=text):
+                    print(f"\nPanos: {text}")
+                case Phase(phase=phase):
+                    print(f"  [{phase}]", file=sys.stderr)
+                case ApprovalOpened(approval=a):
+                    pending.append(a.request_id)
+                    tier = "voice ok" if voice_approvable(a) else "needs a tap"
+                    print(f"\n! {a.tool} ({a.action_class}, {tier}): {a.reason}  /yes or /no")
+                case ApprovalClosed(request_id=rid, status=status):
+                    if rid in pending:
+                        pending.remove(rid)
+                    print(f"  approval {status}", file=sys.stderr)
+                case Closed(reason=reason):
+                    print(f"line closed: {reason}", file=sys.stderr)
+
+    async def type_() -> None:
+        loop = asyncio.get_running_loop()
+        while (text := await loop.run_in_executor(None, sys.stdin.readline)) != "":
+            text = text.strip()
+            try:
+                if text in ("/yes", "/no") and pending:
+                    print(f"  {await line.decide(pending[-1], text == '/yes')}", file=sys.stderr)
+                elif text:
+                    print(f"  {await line.say(text)}", file=sys.stderr)
+            except LineError as e:
+                print(f"  refused: {e}", file=sys.stderr)
+
+    shown = asyncio.create_task(show())
+    typed = asyncio.create_task(type_())
+    await asyncio.wait({shown, typed}, return_when=asyncio.FIRST_COMPLETED)
+    typed.cancel()
+    await line.close()
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="panvoice")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("sessions", help="list live PanCode sessions")
+    p.add_argument("--host", action="append", help="ssh host to also list (repeatable)")
+    p = sub.add_parser("text", help="open a text thread on a session")
+    p.add_argument("session")
+    p.add_argument("--host", help="ssh host the session runs on")
+    p.add_argument("--role", default="pair", choices=["observer", "approver", "pair"])
+    args = parser.parse_args()
+    if args.cmd == "sessions":
+        return asyncio.run(_sessions([None, *(args.host or [])]))
+    return asyncio.run(_text(Target(args.session, args.host), args.role))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
