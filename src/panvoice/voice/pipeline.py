@@ -56,6 +56,7 @@ async def run_call(connection: SmallWebRTCConnection, line: Line) -> None:
 
         stt = create_stt(settings)
         llm = create_llm(settings, system_instruction=build_system_prompt(manifest))
+        llm.tool_ack = bridge.tool_ack
         tts = create_tts(settings)
 
         context = LLMContext(tools=bridge.build_tools())

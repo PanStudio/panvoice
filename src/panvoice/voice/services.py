@@ -1,6 +1,6 @@
 """Lemonade OpenAI-compatible STT, LLM, and TTS services plus env configuration."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from dataclasses import dataclass
 import asyncio
 import os
@@ -20,6 +20,7 @@ from pipecat.frames.frames import (
     MetricsFrame,
     StartFrame,
     TTSAudioRawFrame,
+    TTSSpeakFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -331,6 +332,10 @@ class _TimingChunkStream:
 class LemonadeLLMService(OpenAILLMService):
     """OpenAI-compatible LLM service tuned for Lemonade backends."""
 
+    # Called with a tool's name on the call's first streamed token; a phrase it returns is spoken at once,
+    # ahead of the arguments and the tool's own work.
+    tool_ack: Callable[[str], str | None] | None = None
+
     # FastFlowLM templates reject the OpenAI "developer" role with HTTP 500.
     supports_developer_role: bool = False
 
@@ -346,6 +351,8 @@ class LemonadeLLMService(OpenAILLMService):
 
         async def _emit_tool_start(tool_name: str) -> None:
             await self.push_frame(ToolCallStartedDeltaFrame(tool_name=tool_name))
+            if self.tool_ack is not None and (phrase := self.tool_ack(tool_name)):
+                await self.push_frame(TTSSpeakFrame(text=phrase, append_to_context=False))
 
         async def _emit_timings(timings: dict, ttft_ms: float) -> None:
             data = LLMTimingsMetricsData(

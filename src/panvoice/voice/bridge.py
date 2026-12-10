@@ -44,7 +44,6 @@ from panvoice.line import (
 )
 
 _EMPTY_TURN_GRACE_SECS = 1.5
-_ASK_ACK_DELAY_SECS = 0.4
 _ACK_PHRASE = "On it."
 _NO_LLM_PROPS = FunctionCallResultProperties(run_llm=False)
 
@@ -174,6 +173,7 @@ class LineBridge:
         self._said_queue: list[Said] = []
         self._awaiting_say_response = False
         self._received_say_response = False
+        self._acked = False  # the LLM already spoke the ack for the tool call in flight
 
         self._user_speaking = False
         self._user_turn_pending = False
@@ -316,6 +316,17 @@ class LineBridge:
             return
         await self._worker.queue_frame(TTSSpeakFrame(text=text, append_to_context=append_to_context))
 
+    def tool_ack(self, tool: str) -> str | None:
+        """The ack the LLM speaks the moment it names a tool: only say and ask do slow work."""
+        if tool not in ("say", "ask") or self._closed or (tool == "say" and self.pending_questions):
+            return None
+        self._acked = True
+        return _ACK_PHRASE
+
+    def _take_ack(self) -> bool:
+        acked, self._acked = self._acked, False
+        return acked
+
     async def _speak_opening_brief(self) -> None:
         try:
             text = await self._line.brief()
@@ -341,6 +352,7 @@ class LineBridge:
         await params.result_callback({"status": "ok", "text": text}, properties=_NO_LLM_PROPS)
 
     async def _handle_ask(self, params: FunctionCallParams) -> None:
+        acked = self._take_ack()
         if self._closed:
             await self._speak("The PanCode session has closed.", append_to_context=True)
             await params.result_callback({"error": "The PanCode session has closed."}, properties=_NO_LLM_PROPS)
@@ -349,23 +361,19 @@ class LineBridge:
         if not question:
             await params.result_callback({"error": "Nothing to ask."})
             return
-        ask_task = asyncio.create_task(self._line.ask(question))
+        if not acked:
+            await self._speak(_ACK_PHRASE, append_to_context=False)
         try:
-            done, _ = await asyncio.wait({ask_task}, timeout=_ASK_ACK_DELAY_SECS)
-            if not done:
-                await self._speak(_ACK_PHRASE, append_to_context=False)
-            answer = await ask_task
+            answer = await self._line.ask(question)
         except LineError as exc:
             await self._speak(str(exc), append_to_context=True)
             await params.result_callback({"error": str(exc)}, properties=_NO_LLM_PROPS)
             return
-        finally:
-            if not ask_task.done():
-                ask_task.cancel()
         await self._speak(answer, append_to_context=True)
         await params.result_callback({"status": "answered", "text": answer}, properties=_NO_LLM_PROPS)
 
     async def _handle_say(self, params: FunctionCallParams) -> None:
+        acked = self._take_ack()
         if self._closed:
             await self._speak("The PanCode session has closed.", append_to_context=True)
             await params.result_callback({"error": "The PanCode session has closed."}, properties=_NO_LLM_PROPS)
@@ -396,7 +404,8 @@ class LineBridge:
             await params.result_callback({"error": str(exc)}, properties=_NO_LLM_PROPS)
             return
         self._user_turn_pending = False
-        await self._speak(_ACK_PHRASE, append_to_context=False)
+        if not acked:
+            await self._speak(_ACK_PHRASE, append_to_context=False)
         await params.result_callback({"status": "sent", "detail": detail}, properties=_NO_LLM_PROPS)
 
     async def _handle_interrupt(self, params: FunctionCallParams) -> None:
@@ -542,6 +551,7 @@ class LineBridge:
 
     def on_user_started_speaking(self) -> None:
         self._user_speaking = True
+        self._acked = False  # a barge-in cancels the tool call whose ack was spoken
         self._user_turn_pending = True
         self._cancel_empty_turn_timer()
 
