@@ -343,9 +343,10 @@ def main() -> int:
     if args.cmd == "serve":
         import uvicorn
         from panvoice.server import create_app
-        from panvoice.voice.tts import preload
+        from panvoice.voice import services, tts
 
-        preload()  # the port opens only once the call voice and its fixed phrases are ready
+        tts.preload()  # the port opens only once the call voice and its fixed phrases are ready
+        services.preload()  # and the in-process speech model, when it is the engine
 
         os.environ["PANVOICE_URL"] = f"http://127.0.0.1:{args.port}"  # where ACP agents' speak tool posts
         uvicorn.run(create_app(), host=args.host, port=args.port, timeout_graceful_shutdown=3)

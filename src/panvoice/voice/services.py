@@ -1,11 +1,15 @@
-"""Lemonade speech-to-text services plus env configuration."""
+"""Speech to text: Moonshine in this process, or over Lemonade, plus env configuration."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cache
+import asyncio
 import os
 import re
 from urllib.parse import quote, urlsplit, urlunsplit
 
+import numpy as np
 from loguru import logger
 
 from pipecat.frames.frames import (
@@ -18,6 +22,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
+from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
@@ -25,7 +30,7 @@ from pipecat.utils.types import assert_given
 from websockets.protocol import State
 
 from panvoice.line import Target
-from panvoice.voice.turns import fix_vocabulary, session_files
+from panvoice.voice.turns import file_name_fixer, fix_vocabulary, session_files
 
 DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 LEMONADE_STT_SAMPLE_RATE = 16000
@@ -142,7 +147,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             self.create_task(self._learn_session_files(self._target), "session-files")
 
     async def _learn_session_files(self, target: Target):
-        self._session_files = await session_files(target)
+        self._session_files = file_name_fixer(await session_files(target))
 
     @property
     def send_sample_rate(self) -> int:
@@ -238,14 +243,151 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         await self._handle_transcription_trace(transcript, True)
 
 
+# Words a speech model has no reason to expect; Moonshine leans toward them without retraining. Each call
+# adds its session's Python file names and PANVOICE_STT_KEYTERMS adds more, comma separated. Keep the list
+# short: a long or boosted list invents them.
+_KEYTERMS = ("pytest", "git status", "git diff", "git log", "git commit", "npm install", "PanCode", "Panos")
+_MAX_FILE_KEYTERMS = 12  # a session with more Python files than this biases toward none of them
+_MOONSHINE_TAIL = [0.0] * (LEMONADE_STT_SAMPLE_RATE // 10)
+
+
+def _keyterms(files: Sequence[str] = ()) -> list[str]:
+    extra = [t.strip() for t in os.environ.get("PANVOICE_STT_KEYTERMS", "").split(",") if t.strip()]
+    return list(dict.fromkeys([*_KEYTERMS, *extra, *(files if len(files) <= _MAX_FILE_KEYTERMS else ())]))
+
+
+@cache
+def _moonshine():
+    """The shared in-process Moonshine model: loaded once, then one stream per VAD segment."""
+    # Moonshine decodes on one core; its default thread pool only fights the rest of the machine
+    # (330 ms per flush against 113 ms on a busy zbook).
+    os.environ.setdefault("MOONSHINE_ORT_SINGLE_THREAD", "1")
+    import moonshine_voice
+    from moonshine_voice.transcriber import Transcriber
+
+    arch = moonshine_voice.ModelArch[(os.environ.get("PANVOICE_STT_MODEL") or "medium").upper() + "_STREAMING"]
+    transcriber = Transcriber(*moonshine_voice.get_model_for_language("en", arch))
+    transcriber.set_keyterms(_keyterms())
+    return transcriber
+
+
+class MoonshineLocalSTTService(STTService):
+    """Moonshine streaming in this process: it transcribes while the founder speaks and flushes at VAD stop.
+
+    No socket and no second VAD sit between the call and the model, so the final transcript costs one
+    decode pass instead of a 350 ms silence flush through Lemonade. A fresh stream per segment keeps a
+    reused stream from inventing a leading "Yeah".
+    """
+
+    def __init__(self, *, target: Target | None = None, **kwargs):
+        super().__init__(
+            sample_rate=LEMONADE_STT_SAMPLE_RATE,
+            # A safety net only: every VAD stop ends in a finalized transcript, which ends the turn first.
+            ttfs_p99_latency=1.5,
+            settings=STTSettings(model="moonshine-streaming", language=Language.EN),
+            **kwargs,
+        )
+        # One worker keeps audio in order and the model off the event loop.
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="moonshine")
+        self._stream = None
+        self._speaking = False
+        self._heard = 0.0  # seconds of audio given to the open stream
+        self._speech_from = 0.0  # where in the open stream the founder's speech began
+        self._target = target
+        self._session_files: Callable[[str], str] = lambda text: text
+
+    def _open(self) -> None:
+        self._stream = _moonshine().create_stream(update_interval=0.2)
+        self._stream.start()
+        self._heard = 0.0
+
+    def _add(self, audio: bytes) -> None:
+        pcm = np.frombuffer(audio, dtype=np.int16).astype(np.float32) / 32768.0
+        self._stream.add_audio(pcm.tolist(), LEMONADE_STT_SAMPLE_RATE)
+        self._heard += pcm.size / LEMONADE_STT_SAMPLE_RATE
+
+    def _flush(self) -> str:
+        stream, speech_from = self._stream, self._speech_from
+        # A pass that lands exactly on the last sample leaves the held-back tail undecoded; 100 ms of
+        # silence makes the closing pass that stop() runs decode it.
+        stream.add_audio(_MOONSHINE_TAIL, LEMONADE_STT_SAMPLE_RATE)
+        lines = stream.stop().lines
+        stream.close()
+        self._open()
+        # Lines that ended before this speech began are noise from between turns.
+        return " ".join(t for line in lines if line.start_time + line.duration >= speech_from and (t := line.text.strip()))
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        await asyncio.get_running_loop().run_in_executor(self._worker, self._open)
+        if self._target is not None:
+            self.create_task(self._learn_session_files(self._target), "session-files")
+
+    async def _learn_session_files(self, target: Target):
+        files = await session_files(target)
+        self._session_files = file_name_fixer(files)
+        # Key terms may change while a stream runs; they apply from the next decode pass.
+        self._worker.submit(_moonshine().set_keyterms, _keyterms(files))
+
+    async def cleanup(self):
+        self._worker.shutdown(wait=False, cancel_futures=True)
+        await super().cleanup()
+
+    async def run_stt(self, audio: bytes):
+        # Never awaited: waiting on a decode pass would hold back the audio the VAD downstream needs.
+        self._worker.submit(self._add, audio)
+        yield None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, VADUserStartedSpeakingFrame):
+            self._speaking = True
+            # VAD confirms speech 0.2 s after it began; half a second more covers a soft first word.
+            self._worker.submit(lambda: setattr(self, "_speech_from", self._heard - 0.7))
+        elif isinstance(frame, VADUserStoppedSpeakingFrame):
+            self._speaking = False
+            self.create_task(self._finalize(), "moonshine-final")
+
+    async def _finalize(self) -> None:
+        raw = await asyncio.get_running_loop().run_in_executor(self._worker, self._flush)
+        text = fix_vocabulary(self._session_files(raw))
+        if not text:
+            if not self._speaking:
+                await self.push_frame(TranscriptionFinalizedFrame())
+            return
+        await self.emit_stt_usage_metrics()
+        frame = TranscriptionFrame(text, self._user_id, time_now_iso8601())
+        # Speech that resumed while this was decoding keeps the turn open: only the last segment is final.
+        frame.finalized = not self._speaking
+        await self.push_frame(frame)
+
+
 STT_MODELS = {"moonshine": "Moonshine-Medium-Streaming", "whisper": "whisper-v3-turbo-FLM"}
 
 
-def create_stt(settings: VoiceSettings, target: Target | None = None) -> STTService:
-    engine = os.environ.get("PANVOICE_STT_ENGINE") or "moonshine"
-    if engine not in STT_MODELS:
+def _engine() -> str:
+    engine = os.environ.get("PANVOICE_STT_ENGINE") or "moonshine-local"
+    if engine == "moonshine-local":
+        try:
+            _moonshine()
+        except Exception as exc:
+            logger.warning("Moonshine failed to load in process ({}); transcribing over Lemonade", exc)
+            return "moonshine"
+    elif engine not in STT_MODELS:
         logger.warning("Unknown PANVOICE_STT_ENGINE {!r}; using moonshine", engine)
-        engine = "moonshine"
+        return "moonshine"
+    return engine
+
+
+def preload() -> None:
+    """Load the in-process speech model now when it is the call's engine, so no call waits for it."""
+    _engine()
+
+
+def create_stt(settings: VoiceSettings, target: Target | None = None) -> STTService:
+    engine = _engine()
+    if engine == "moonshine-local":
+        return MoonshineLocalSTTService(target=target)
     model = os.environ.get("PANVOICE_STT_MODEL") or STT_MODELS[engine]
     if engine == "whisper":
         # Whole-utterance HTTP transcription: the most accurate, but 1 to 5 s on a shared NPU.

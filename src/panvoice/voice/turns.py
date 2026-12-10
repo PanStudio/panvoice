@@ -31,6 +31,7 @@ _MID_THOUGHT = frozenset(
     "um uh er erm hmm".split()
 )
 # "can you check", "please run": a command verb right after a lead-in still owes its object.
+_BEFORE_END = frozenset("the an to at".split())  # "the end" is a whole thought; "calc.py end" is not
 _LEAD_INS = frozenset("you please to and then just let's lets".split())
 _COMMAND_VERBS = frozenset(
     "check run open show tell read fix add find make look try use update change remove delete write explain "
@@ -50,38 +51,46 @@ def _file_key(name: str) -> str:
     return re.sub(r"[\s_-]+", "_", name.lower())
 
 
-async def session_files(target: Target) -> Callable[[str], str]:
+async def session_files(target: Target) -> list[str]:
+    """Names of the .py files at the top of the session's local working directory or one level down, inside it.
+
+    The directory is listed, never read; a remote or unknown session has none.
+    """
+    try:
+        if target.host is not None:
+            return []
+        if target.agent == "pancode":
+            listed = await list_sessions(pancode=os.environ.get("PANVOICE_PANCODE") or "pancode")
+        else:
+            listed = acp.list_active_sessions()
+        cwd = next((s.get("cwd") for s in listed if target.session_id in (s.get("id"), s.get("session_id"))), None)
+        if not cwd:
+            return []
+        root = Path(cwd).resolve()
+        return sorted({p.name for p in (*root.glob("*.py"), *root.glob("*/*.py")) if p.resolve().is_relative_to(root)})
+    except (LineError, OSError, ValueError):
+        return []
+
+
+def file_name_fixer(files: list[str]) -> Callable[[str], str]:
     """Rewrite the session's own Python files spoken as words ("test calc pi") as their names (test_calc.py).
 
-    Only .py files at the top of the session's local working directory or one level down, and inside it, count,
-    so "the value of pi" stays. The directory is listed, never read.
+    Only these names count, so "the value of pi" stays.
     """
-    names: dict[str, str] = {}
-    try:
-        if target.host is None:
-            if target.agent == "pancode":
-                listed = await list_sessions(pancode=os.environ.get("PANVOICE_PANCODE") or "pancode")
-            else:
-                listed = acp.list_active_sessions()
-            cwd = next((s.get("cwd") for s in listed if target.session_id in (s.get("id"), s.get("session_id"))), None)
-            root = Path(cwd).resolve() if cwd else None
-            if root is not None:
-                for path in (*root.glob("*.py"), *root.glob("*/*.py")):
-                    if path.resolve().is_relative_to(root):
-                        names[_file_key(path.stem)] = path.stem
-    except (LineError, OSError, ValueError):
-        pass
-    if not names:
+    if not files:
         return lambda text: text
-    spoken = "|".join(r"[\s_-]+".join(map(re.escape, re.split(r"[_-]+", stem))) for stem in sorted(names.values(), key=len, reverse=True))
+    stems = {_file_key(f.removesuffix(".py")): f.removesuffix(".py") for f in files}
+    spoken = "|".join(r"[\s_-]+".join(map(re.escape, re.split(r"[_-]+", stem))) for stem in sorted(stems.values(), key=len, reverse=True))
     pattern = re.compile(rf"\b({spoken})(?:\s*\.\s*|\s+dot\s+|\s+)(?:python|py|pi|pie|pipe)\b", re.I)
-    return lambda text: pattern.sub(lambda m: f"{names[_file_key(m[1])]}.py", text)
+    return lambda text: pattern.sub(lambda m: f"{stems[_file_key(m[1])]}.py", text)
 
 
 def ends_mid_thought(text: str) -> bool:
     words = re.findall(r"[a-z']+", text.lower())
     if not words:
         return False
+    if len(words) > 1 and words[-1] == "end" and words[-2] not in _BEFORE_END:
+        return True  # recognizers write a trailing "and" as "end"
     return words[-1] in _MID_THOUGHT or (len(words) > 1 and words[-1] in _COMMAND_VERBS and words[-2] in _LEAD_INS)
 
 
@@ -97,17 +106,20 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
 
     Smart Turn judges the audio. When it calls the turn complete but the transcript ends on a word
     that promises more ("on the", "and", "um"), the stop waits until hold_secs after the speaker
-    went quiet; speaking again inside that window keeps the turn open. A turn whose speech the
+    went quiet; speaking again inside that window keeps the turn open. Any other stop comes no sooner
+    than min_quiet_secs after the speaker went quiet, so a pause between two clauses that a fast
+    recognizer would otherwise beat does not end the turn. A turn whose speech the
     recognizer finalized as empty, or never transcribed before the STT safety net, ends then
     instead of stalling for the 5 s turn timeout. A stop that falls while the VAD already hears
     speech it has not yet confirmed waits for it: confirmed speech keeps the turn open, a false start
     ends it. After a finished sentence the VAD is quiet, so this costs nothing.
     """
 
-    def __init__(self, *, vad: VADAnalyzer, hold_secs: float = 1.5, **kwargs):
+    def __init__(self, *, vad: VADAnalyzer, hold_secs: float = 1.5, min_quiet_secs: float = 0.4, **kwargs):
         super().__init__(**kwargs)
         self._vad = vad
         self._hold_secs = hold_secs
+        self._min_quiet_secs = min_quiet_secs
         self._quiet_since = 0.0
         self._hold_task: asyncio.Task | None = None
 
@@ -138,7 +150,8 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
     async def report_user_turn_stopped(self, **kwargs):
         if self._hold_task is not None:
             return
-        wait = self._quiet_since + self._hold_secs - time.monotonic() if ends_mid_thought(self._text) else 0
+        hold = self._hold_secs if ends_mid_thought(self._text) else self._min_quiet_secs
+        wait = self._quiet_since + hold - time.monotonic()
         if wait > 0 or self._voice_rising():
             self._hold_task = self.task_manager.create_task(self._release(wait, kwargs), f"{self}::hold")
             return

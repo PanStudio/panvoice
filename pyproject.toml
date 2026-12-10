@@ -10,6 +10,7 @@ authors = [{ name = "Anthony Kougkas" }]
 dependencies = [
     "fastapi>=0.115",
     "httpx>=0.28",
+    "moonshine-voice==0.1.6",
     "pipecat-ai[openai,silero,webrtc]>=1.18,<2",
     "pocket-tts>=4.0.1",
     "ptts>=0.8.4",
