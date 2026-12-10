@@ -1,7 +1,6 @@
 """Line-to-pipeline router bridge: manifest tools, system prompt, and live event relay."""
 
 import asyncio
-from typing import Any
 
 from loguru import logger
 
@@ -65,7 +64,10 @@ def build_system_prompt(manifest: Manifest) -> str:
 
     caps = manifest.commands
     if "brief" in caps:
-        parts.append("Call brief for a quick status check.")
+        parts.append(
+            "Call brief only for the session's own status (idle, working, waiting). "
+            "Anything about the project itself, such as git, tests or files, is ask for a question or say for a task."
+        )
     if "ask" in caps:
         parts.append("Call ask for questions about the project, code, or session.")
     if "say" in caps:
@@ -132,28 +134,6 @@ def format_question_context(request_id: str, questions: tuple[Question, ...]) ->
     return "\n".join(lines)
 
 
-def format_run_event_speech(event: RunEvent) -> str:
-    payload = event.payload
-    if event.kind == "run.completed":
-        agent = str(payload.get("agentId") or "A worker")
-        outcome = str(payload.get("outcome") or "").strip()
-        if outcome and outcome != "succeeded":
-            return f"{agent} finished with {outcome}."
-        return f"{agent} finished."
-    if event.kind == "run.failed":
-        agent = str(payload.get("agentId") or "A worker")
-        detail = str(payload.get("outcomeDetail") or payload.get("reason") or "").strip()
-        if detail:
-            short = detail if len(detail) <= 100 else detail[:97].rstrip() + "..."
-            return f"{agent} failed: {short}."
-        return f"{agent} failed."
-    if event.kind == "job.changed":
-        job_id = str(payload.get("jobId") or "job")
-        state = str(payload.get("state") or "updated")
-        return f"Job {job_id} is now {state}."
-    return f"Session update: {event.kind}."
-
-
 class _SpeechStateObserver(BaseObserver):
     """Notifies LineBridge when user or bot speech starts and stops."""
 
@@ -191,7 +171,7 @@ class LineBridge:
         self.pending_approvals: dict[str, Approval] = {}
         self.pending_questions: dict[str, tuple[Question, ...]] = {}
         self.phase: str | None = None
-        self._said_queue: list[str] = []
+        self._said_queue: list[Said] = []
         self._awaiting_say_response = False
         self._received_say_response = False
 
@@ -202,7 +182,10 @@ class LineBridge:
 
         self._brief_tool = FunctionSchema(
             name="brief",
-            description="Get a quick spoken status summary from PanCode.",
+            description=(
+                "Session status only: whether Panos is idle or working, on what, and what waits on the user. "
+                "Not for questions about code, files, tests or git; use ask for those."
+            ),
             properties={},
             required=[],
             handler=self._handle_brief,
@@ -615,8 +598,18 @@ class LineBridge:
             return
         batch = self._said_queue[:]
         self._said_queue.clear()
-        for text in batch:
-            await self._speak(text, append_to_context=True)
+        for said in batch:
+            if said.kind == "response":
+                await self._speak(said.text, append_to_context=True)
+                continue
+            message = (
+                f"[Agent reply, written for a screen]\n{said.text}\n"
+                "Tell the user what it means in one or two short spoken sentences, in first person. "
+                "Never read code, file paths, diffs or command lines aloud."
+            )
+            await self._worker.queue_frame(
+                LLMMessagesAppendFrame(messages=[{"role": "user", "content": message}], run_llm=True)
+            )
 
     async def _consume_events(self) -> None:
         assert self._worker is not None
@@ -628,14 +621,14 @@ class LineBridge:
                         if self._awaiting_say_response and self._received_say_response and phase in ("idle", "ended"):
                             self._awaiting_say_response = False
                             self._received_say_response = False
-                    case Said(text=text, kind=kind):
-                        # Only speak non-empty voice-register responses produced for a call-initiated say turn.
-                        if kind == "response" and text.strip() and self._awaiting_say_response:
+                    case Said(text=text, kind=kind) as said:
+                        # Only relay answers to a say this call sent; the operator's own turns stay on their screen.
+                        if kind in ("response", "screen") and text.strip() and self._awaiting_say_response:
                             self._received_say_response = True
                             if self.phase in (None, "idle", "ended"):
                                 self._awaiting_say_response = False
                                 self._received_say_response = False
-                            self._said_queue.append(text)
+                            self._said_queue.append(said)
                             self._maybe_schedule_flush()
                     case ApprovalOpened(approval=approval):
                         self.pending_approvals[approval.request_id] = approval
@@ -685,8 +678,9 @@ class LineBridge:
                                 run_llm=False,
                             )
                         )
-                    case RunEvent() as run_event:
-                        await self._speak(format_run_event_speech(run_event), append_to_context=True)
+                    case RunEvent() as run_event if not self._awaiting_say_response:
+                        # While this call waits on its own say, the answer itself tells the user the work ended.
+                        await self._speak(run_event.summary(), append_to_context=True)
                     case ManifestChanged(manifest=manifest):
                         self._manifest = manifest
                         await self._sync_tools()

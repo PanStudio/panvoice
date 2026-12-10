@@ -9,6 +9,7 @@ import {
 } from "./api.js";
 import { CallController } from "./call.js";
 import { enablePush, getPushStatus, registerServiceWorker } from "./push.js";
+import { renderStartSession } from "./start.js";
 
 const MAX_FEED_ITEMS = 60;
 const SESSION_POLL_MS = 15000;
@@ -1173,6 +1174,10 @@ async function boot() {
   renderApprovalBadges();
   applyRoute();
   refreshSessions();
+  renderStartSession(document.getElementById("start-session"), async (target) => {
+    await refreshSessions();
+    if (await handleWatch(target.session_id)) navigate("thread", target.session_id);
+  });
 
   connectEvents({
     onEvent: handleEvent,

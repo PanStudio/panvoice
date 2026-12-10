@@ -43,6 +43,8 @@ from panvoice.line import (
     Target,
     voice_approvable,
 )
+from panvoice import acp
+from panvoice.line import Line
 from panvoice.pancode import AttachLine, list_sessions
 from panvoice.push import PushService
 
@@ -94,6 +96,13 @@ def _write_private_json(path: Path, data: Any) -> None:
         except OSError:
             pass
         raise
+
+
+def _make_line(session: str, host: str | None, pancode: str) -> Line:
+    """The line that serves a session: PanVoice-owned ACP sessions live in-process, the rest are PanCode."""
+    if host is None and acp.has_session(session):
+        return acp.open_line(Target(session, agent="acp"))
+    return AttachLine(Target(session, host), role="pair", label="panvoice", pancode=pancode)
 
 
 def _normalize_host(host: str | None) -> str | None:
@@ -165,23 +174,6 @@ class IdentityMiddleware:
         await self.app(scope, receive, send)
 
 
-def _summarize_run_event(event: RunEvent) -> str:
-    payload = event.payload
-    agent = str(payload.get("agentId") or "Worker")
-    if event.kind == "run.completed":
-        outcome = str(payload.get("outcome") or "").strip()
-        return f"{agent} finished ({outcome})." if outcome and outcome != "succeeded" else f"{agent} finished."
-    if event.kind == "run.failed":
-        detail = str(payload.get("outcomeDetail") or payload.get("reason") or "").strip()
-        if detail:
-            short = detail if len(detail) <= 120 else detail[:117].rstrip() + "..."
-            return f"{agent} failed: {short}"
-        return f"{agent} failed."
-    job_id = str(payload.get("jobId") or "job")
-    state = str(payload.get("state") or "updated")
-    return f"Job {job_id}: {state}"
-
-
 def _serialize_event(session: str, host: str | None, event: LineEvent, role: str | None = None) -> dict[str, Any]:
     base: dict[str, Any] = {"session": session, "host": host}
     match event:
@@ -236,7 +228,7 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
                 **base,
                 "kind": kind,
                 "payload": dict(payload),
-                "summary": _summarize_run_event(event),
+                "summary": event.summary(),
             }
         case ManifestChanged(manifest=manifest):
             return {
@@ -316,9 +308,11 @@ class WatchHub:
         return loaded
 
     def _save_watched(self) -> None:
+        # ACP sessions die with the daemon, so only PanCode sessions are worth re-watching after a restart.
         records = [
             {"session": session, "host": host, "watched_at": watched_at}
             for (host, session), watched_at in self._watched.items()
+            if not (host is None and acp.has_session(session))
         ]
         _write_private_json(self._watched_path, records)
 
@@ -363,12 +357,7 @@ class WatchHub:
             return
         self._rewatching.add(key)
         host, session = key
-        line = AttachLine(
-            Target(session, host),
-            role="pair",
-            label="panvoice",
-            pancode=self._pancode_factory(),
-        )
+        line = _make_line(session, host, self._pancode_factory())
         try:
             manifest = await line.open()
         except (LineError, OSError) as exc:
@@ -413,12 +402,7 @@ class WatchHub:
                 self._save_watched()
                 return existing
 
-            line = AttachLine(
-                Target(session, norm_host),
-                role="pair",
-                label="panvoice",
-                pancode=self._pancode_factory(),
-            )
+            line = _make_line(session, norm_host, self._pancode_factory())
             try:
                 manifest = await line.open()
             except Exception:
@@ -495,7 +479,7 @@ class WatchHub:
                             "session": session,
                             "host": host,
                             "quiet": True,
-                            "summary": _summarize_run_event(event),
+                            "summary": event.summary(),
                             "run_id": str(event.payload.get("runId") or ""),
                             "agent_id": str(event.payload.get("agentId") or ""),
                         }
@@ -519,6 +503,9 @@ class WatchHub:
                 if self._questions.get(rid) == entry.key:
                     self._questions.pop(rid, None)
             entry.open_questions.clear()
+            if isinstance(entry.line, acp.AcpLine) and self._watched.pop(entry.key, None) is not None:
+                # A PanVoice-owned session that ended is gone for good; there is nothing to re-watch.
+                self._close_reasons.pop(entry.key, None)
             await entry.close_once()
 
     def _broadcast(self, payload: dict[str, Any] | None) -> None:
@@ -633,7 +620,7 @@ class OfferPatchRequest(BaseModel):
 
 
 class WatchRequest(BaseModel):
-    session: str
+    session: str = Field(min_length=1)
     host: str | None = None
 
 
@@ -665,7 +652,7 @@ def create_app() -> FastAPI:
     hub = WatchHub(push)
     webrtc_handler = SmallWebRTCRequestHandler()
     call_tasks: set[asyncio.Task[None]] = set()
-    call_lines: set[AttachLine] = set()
+    call_lines: set[Line] = set()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -685,10 +672,12 @@ def create_app() -> FastAPI:
                 await asyncio.gather(*(line.close() for line in list(call_lines)), return_exceptions=True)
                 call_lines.clear()
             await hub.close()
+            await acp.close_all()
             await push.close()
 
     app = FastAPI(title="PanVoice", lifespan=lifespan)
     app.add_middleware(IdentityMiddleware)
+    app.include_router(acp.router)
     app.state.push = push
     app.state.hub = hub
     app.state.webrtc = webrtc_handler
@@ -711,12 +700,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=503, detail=f"voice engine unavailable: {exc}") from exc
 
         async def on_connection(connection: SmallWebRTCConnection) -> None:
-            line = AttachLine(
-                Target(target_session, _normalize_host(host)),
-                role="pair",
-                label="panvoice",
-                pancode=_pancode_bin(),
-            )
+            line = _make_line(target_session, _normalize_host(host), _pancode_bin())
             call_lines.add(line)
 
             async def _run() -> None:
@@ -798,6 +782,26 @@ def create_app() -> FastAPI:
                 entry["watched_at"] = info["watched_at"] if info is not None else None
                 entry["close_reason"] = info["close_reason"] if info is not None else None
                 live.append(entry)
+        for item in acp.list_active_sessions():
+            key = (None, item["session_id"])
+            seen_keys.add(key)
+            info = watched_map.get(key)
+            live.append(
+                {
+                    "id": item["session_id"],
+                    "ssh_host": None,
+                    "host": _LOCAL_HOSTNAME,
+                    "state": "live",
+                    "surface": item["agent"],
+                    "model": item["agent"],
+                    "cwd": item["cwd"],
+                    "phase": item["phase"],
+                    "watched": info is not None,
+                    "callable": True,
+                    "watched_at": info["watched_at"] if info is not None else None,
+                    "close_reason": None,
+                }
+            )
         for key, info in watched_map.items():
             if key in seen_keys:
                 continue

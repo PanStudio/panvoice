@@ -19,7 +19,6 @@ from panvoice.line import (
     Closed,
     LineError,
     Phase,
-    RunEvent,
     Said,
     Target,
     voice_approvable,
@@ -77,49 +76,49 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
         ack = await line1.say("hello world")
         assert ack == "sent"
 
-        batch1 = await _collect_until(ev1, lambda e: isinstance(e, RunEvent))
-        batch2 = await _collect_until(ev2, lambda e: isinstance(e, RunEvent))
+        batch1 = await _collect_until(ev1, lambda e: e == Phase("idle"))
+        batch2 = await _collect_until(ev2, lambda e: e == Phase("idle"))
         assert batch1 == batch2
         said_events = [e for e in batch1 if isinstance(e, Said)]
-        assert said_events == [Said(text="Echo (default): hello world.", kind="response")]
-        assert batch1[-1] == RunEvent("run.completed", {"stop_reason": "end_turn"})
+        assert said_events == [Said(text="Echo (default): hello world.", kind="screen")]
+        assert (batch1[-2].kind, batch1[-2].payload["stopReason"]) == ("run.completed", "end_turn")
 
-        # brief synthesizes locally with state, duration, and first sentence of last response.
+        # brief synthesizes state and duration locally and never quotes screen-register text.
         summary = await line1.brief()
         assert summary.startswith("Idle for ")
-        assert "Echo (default): hello world." in summary
+        assert "Echo" not in summary
 
         # Plan updates and tool calls become Phase changes, never speech.
         await line1.say("plan")
-        plan_batch = await _collect_until(ev1, lambda e: isinstance(e, RunEvent))
-        await _collect_until(ev2, lambda e: isinstance(e, RunEvent))
+        plan_batch = await _collect_until(ev1, lambda e: e == Phase("idle"))
+        await _collect_until(ev2, lambda e: e == Phase("idle"))
         phases = [e.phase for e in plan_batch if isinstance(e, Phase)]
         assert "planning" in phases
         assert "tool:read" in phases
         assert [e for e in plan_batch if isinstance(e, Said)] == [
-            Said(text="Plan complete. All files checked.", kind="response")
+            Said(text="Plan complete. All files checked.", kind="screen")
         ]
 
         # Refusal stopReason becomes run.failed.
         await line1.say("fail")
-        fail_batch = await _collect_until(ev1, lambda e: isinstance(e, RunEvent))
-        await _collect_until(ev2, lambda e: isinstance(e, RunEvent))
-        assert fail_batch[-1] == RunEvent("run.failed", {"stop_reason": "refusal"})
+        fail_batch = await _collect_until(ev1, lambda e: e == Phase("idle"))
+        await _collect_until(ev2, lambda e: e == Phase("idle"))
+        assert (fail_batch[-2].kind, fail_batch[-2].payload["stopReason"]) == ("run.failed", "refusal")
 
         # interrupt sends session/cancel and completes with run.failed (stop_reason=cancelled).
         await line1.say("slow")
         assert (await line1.brief()).startswith("Working for ")
         await asyncio.sleep(0.05)
         assert await line1.interrupt() == "cancelled"
-        cancel_batch = await _collect_until(ev1, lambda e: isinstance(e, RunEvent))
-        await _collect_until(ev2, lambda e: isinstance(e, RunEvent))
-        assert cancel_batch[-1] == RunEvent("run.failed", {"stop_reason": "cancelled"})
+        cancel_batch = await _collect_until(ev1, lambda e: e == Phase("idle"))
+        await _collect_until(ev2, lambda e: e == Phase("idle"))
+        assert (cancel_batch[-2].kind, cancel_batch[-2].payload["stopReason"]) == ("run.failed", "cancelled")
 
         # Closing one consumer leaves the shared process and second consumer alive.
         await line1.close()
         assert await anext(ev1) == Closed("line closed")
         assert await line2.say("still alive") == "sent"
-        alive_batch = await _collect_until(ev2, lambda e: isinstance(e, RunEvent))
+        alive_batch = await _collect_until(ev2, lambda e: e == Phase("idle"))
         assert any(isinstance(e, Said) and "still alive" in e.text for e in alive_batch)
     finally:
         await line1.close()
@@ -170,30 +169,29 @@ async def test_permission_tiering_and_decide_options(tmp_path, acp_kind, expecte
         status = await line.decide(opened.approval.request_id, allow)
         assert status == ("granted" if allow else "denied")
 
-        post = await _collect_until(events, lambda e: isinstance(e, RunEvent))
+        post = await _collect_until(events, lambda e: e == Phase("idle"))
         closed_events = [e for e in post if isinstance(e, ApprovalClosed)]
         assert closed_events == [ApprovalClosed(opened.approval.request_id, "granted" if allow else "denied")]
 
         expected_option = "opt-allow-once" if allow else "opt-reject-once"
         said_events = [e for e in post if isinstance(e, Said)]
-        assert said_events == [Said(text=f"Decision was {expected_option}.", kind="response")]
-        assert post[-1] == RunEvent("run.completed", {"stop_reason": "end_turn"})
+        assert said_events == [Said(text=f"Decision was {expected_option}.", kind="screen")]
+        assert (post[-2].kind, post[-2].payload["stopReason"]) == ("run.completed", "end_turn")
     finally:
         await line.close()
         await acp.end_session(target.session_id)
 
 
 @pytest.mark.asyncio
-async def test_session_load_suppresses_replay_and_preserves_last_response(monkeypatch, tmp_path):
+async def test_session_load_suppresses_replay(monkeypatch, tmp_path):
     monkeypatch.setenv("FAKE_ACP_LOAD_ONLY", "1")
     repo = _init_git_repo(tmp_path / "repo")
     target = await acp.start_session("codex", str(repo), resume="hist-1", command=FAKE_ACP_CMD)
     line = acp.open_line(target)
     try:
         await line.open()
-        summary = await line.brief()
-        assert "Latest historical reply." in summary
-        assert "Old answer" not in summary
+        assert (await line.brief()).startswith("Idle for ")
+        assert line._queue.empty()
     finally:
         await line.close()
         await acp.end_session(target.session_id)

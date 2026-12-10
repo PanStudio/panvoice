@@ -12,12 +12,11 @@ import atexit
 import json
 import logging
 import os
-import re
 import shutil
 import signal
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +68,6 @@ _LOCAL_BIN = str(Path.home() / ".local" / "bin")
 _MAX_PROJECTS = 40
 _PROJECT_DEPTH = 2
 _RPC_TIMEOUT_SECS = 30.0
-_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\n+")
 
 
 @dataclass(frozen=True)
@@ -209,17 +207,6 @@ def list_projects(limit: int = _MAX_PROJECTS, max_depth: int = _PROJECT_DEPTH) -
     return [{"path": str(path), "name": path.name, "updated_at": mtime} for path, mtime in ordered]
 
 
-def _first_sentence(text: str, max_chars: int = 180) -> str:
-    cleaned = " ".join(text.replace("`", "").split()).strip()
-    if not cleaned:
-        return ""
-    parts = _SENTENCE_SPLIT.split(cleaned, maxsplit=1)
-    sentence = parts[0].strip()
-    if len(sentence) > max_chars:
-        sentence = sentence[: max_chars - 1].rstrip() + "…"
-    return sentence
-
-
 def _format_duration(seconds: float) -> str:
     whole = max(0, int(seconds))
     if whole < 60:
@@ -336,7 +323,6 @@ class _AcpSession:
 
         self.phase = "idle"
         self._phase_since = time.monotonic()
-        self.last_response = ""
         self._msg_buf: list[str] = []
         self._msg_id: str | None = None
 
@@ -411,12 +397,9 @@ class _AcpSession:
                 "session/load",
                 {"sessionId": session_id, "cwd": self.cwd, "mcpServers": []},
             )
-            if self._msg_buf:
-                text = "".join(self._msg_buf).strip()
-                if text:
-                    self.last_response = text
-                self._msg_buf.clear()
-                self._msg_id = None
+            # Replayed history is not news; drop it rather than speak it.
+            self._msg_buf.clear()
+            self._msg_id = None
             return res
         finally:
             self._loading = False
@@ -495,8 +478,7 @@ class _AcpSession:
         self._msg_id = None
         if not text:
             return
-        self.last_response = text
-        self._emit(Said(text=text, kind="response"))
+        self._emit(Said(text=text, kind="screen"))
 
     async def _send_json(self, payload: Mapping[str, Any]) -> None:
         if self._closed or self._proc is None or self._proc.stdin is None:
@@ -565,28 +547,22 @@ class _AcpSession:
             self._turn_active = False
             raise
         except Exception as exc:
-            self._flush_message()
-            self._turn_active = False
-            self._set_phase("idle")
-            self._emit(RunEvent("run.failed", {"reason": str(exc)}))
-            return
-
-        self._flush_message()
-        self._turn_active = False
-        self._set_phase("idle")
+            msg = {"error": {"message": str(exc)}}
+        agent = ADAPTERS[self.agent].name
         if "error" in msg:
             err = msg["error"]
             reason = err.get("message", str(err)) if isinstance(err, Mapping) else str(err)
-            code = err.get("code") if isinstance(err, Mapping) else None
-            self._emit(RunEvent("run.failed", {"reason": reason, "code": code}))
-            return
-
-        result = msg.get("result") if isinstance(msg.get("result"), Mapping) else {}
-        stop_reason = str(result.get("stopReason") or "end_turn")
-        if stop_reason == "end_turn":
-            self._emit(RunEvent("run.completed", {"stop_reason": stop_reason}))
+            event = RunEvent("run.failed", {"agentId": agent, "reason": reason})
         else:
-            self._emit(RunEvent("run.failed", {"stop_reason": stop_reason}))
+            result = msg.get("result") if isinstance(msg.get("result"), Mapping) else {}
+            stop_reason = str(result.get("stopReason") or "end_turn")
+            kind = "run.completed" if stop_reason == "end_turn" else "run.failed"
+            event = RunEvent(kind, {"agentId": agent, "stopReason": stop_reason})
+        # The answer, then the outcome, then idle: a listener knows the turn is over when it hears it.
+        self._flush_message()
+        self._turn_active = False
+        self._emit(event)
+        self._set_phase("idle")
 
     async def interrupt(self) -> str:
         if self._closed or self.target is None:
@@ -637,9 +613,7 @@ class _AcpSession:
             head = f"Working for {elapsed}."
         else:
             head = f"Idle for {elapsed}."
-        summary = _first_sentence(self.last_response)
-        if summary:
-            return f"{head} Last reply: {summary}"
+        # The last reply is written for a screen, so it never goes into speech verbatim.
         return head
 
     def summary_dict(self) -> dict[str, Any]:
@@ -851,6 +825,8 @@ class _AcpSession:
 class AcpLine:
     """Consumer handle implementing the Line protocol against a shared _AcpSession."""
 
+    role = "pair"  # PanVoice owns the session, so every consumer may steer it
+
     def __init__(self, session: _AcpSession) -> None:
         assert session.target is not None
         self.target: Target = session.target
@@ -979,6 +955,10 @@ async def start_session(
         await existing.shutdown("replaced by resumed session")
     _REGISTRY.add(session)
     return target
+
+
+def has_session(session_id: str) -> bool:
+    return _REGISTRY.get(session_id) is not None
 
 
 def open_line(target: Target) -> AcpLine:

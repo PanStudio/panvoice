@@ -71,7 +71,11 @@ class Answer:
 
 @dataclass(frozen=True)
 class Said:
-    """A transcript block worth relaying: the agent's answer, or a note."""
+    """A transcript block worth relaying.
+
+    kind "response" is the agent's answer written for the ear and is spoken as is; "screen" is an
+    answer written for a screen, which the front-agent summarizes; "note" is never spoken.
+    """
 
     text: str
     kind: str
@@ -111,6 +115,17 @@ class RunEvent:
 
     kind: str
     payload: Mapping[str, Any] = field(default_factory=dict)
+
+    def summary(self) -> str:
+        """One short sentence for a notification or for speech."""
+        agent = str(self.payload.get("agentId") or "A worker")
+        if self.kind == "run.completed":
+            outcome = str(self.payload.get("outcome") or "").strip()
+            return f"{agent} finished with {outcome}." if outcome and outcome != "succeeded" else f"{agent} finished."
+        if self.kind == "run.failed":
+            detail = str(self.payload.get("outcomeDetail") or self.payload.get("reason") or "").strip()
+            return f"{agent} failed: {detail[:100].rstrip('.')}." if detail else f"{agent} failed."
+        return f"Job {self.payload.get('jobId') or ''} is now {self.payload.get('state') or 'updated'}.".replace("  ", " ")
 
 
 @dataclass(frozen=True)
