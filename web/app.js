@@ -19,17 +19,15 @@ const ICON_WAVE = `<svg viewBox="0 0 24 24" width="34" height="34" fill="none"><
 const ICON_MIC = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const ICON_MIC_OFF = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.4-1.8M5 11a7 7 0 0 0 11.5 5.4M19 11a7 7 0 0 1-.5 2.6M12 18v3m-3 0h6M3 3l18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
+const PUSH_LABELS = { enabled: "Alerts on", denied: "Blocked", "ios-install": "Add to Home" };
+const SSE_LABELS = { open: "Live", connecting: "Connecting…" };
+const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+
 const state = {
   route: { view: "call", session: null, host: null },
   sessions: [],
   sessionsError: "",
-  watched: new Set(),
-  callable: new Set(),
-  watchedAt: new Map(),
-  closeReasons: new Map(),
-  watchBusy: new Set(),
-  watchErrors: new Map(),
-  phases: new Map(),
+  meta: new Map(),
   approvals: new Map(),
   deciding: new Set(),
   questions: new Map(),
@@ -41,158 +39,130 @@ const state = {
   call: null,
 };
 
+const $ = (id) => document.getElementById(id);
 const dom = {
-  app: document.getElementById("app"),
-  sseIndicator: document.getElementById("sse-indicator"),
-  pushBtn: document.getElementById("push-btn"),
-  pushBtnLabel: document.getElementById("push-btn-label"),
-  toast: document.getElementById("toast"),
-
-  viewCall: document.getElementById("view-call"),
-  viewInbox: document.getElementById("view-inbox"),
-  viewThread: document.getElementById("view-thread"),
-  tabbar: document.getElementById("tabbar"),
-  tabCall: document.getElementById("tab-call"),
-  tabInbox: document.getElementById("tab-inbox"),
-  tabCallLive: document.getElementById("tab-call-live"),
-  tabInboxBadge: document.getElementById("tab-inbox-badge"),
-
-  callApprovalBanner: document.getElementById("call-approval-banner"),
-  callApprovalText: document.getElementById("call-approval-text"),
-  callTargetSelect: document.getElementById("call-target-select"),
-  callNotice: document.getElementById("call-notice"),
-  callNoticeText: document.getElementById("call-notice-text"),
-  callNoticeClose: document.getElementById("call-notice-close"),
-  heroCallBtn: document.getElementById("hero-call-btn"),
-  heroCallIcon: document.getElementById("hero-call-icon"),
-  heroCallLabel: document.getElementById("hero-call-label"),
-  heroCallTimer: document.getElementById("hero-call-timer"),
-  callTitle: document.getElementById("call-title"),
-  callSubtitle: document.getElementById("call-subtitle"),
-  callControls: document.getElementById("call-controls"),
-  muteBtn: document.getElementById("mute-btn"),
-  muteIcon: document.getElementById("mute-icon"),
-  muteLabel: document.getElementById("mute-label"),
-  hangupBtn: document.getElementById("hangup-btn"),
-  wakePill: document.getElementById("wake-pill"),
-  icePill: document.getElementById("ice-pill"),
-  callThreadLink: document.getElementById("call-thread-link"),
-
-  inboxApprovalsSection: document.getElementById("inbox-approvals-section"),
-  approvalsCount: document.getElementById("approvals-count"),
-  approvalsList: document.getElementById("approvals-list"),
-  sessionsCount: document.getElementById("sessions-count"),
-  sessionsError: document.getElementById("sessions-error"),
-  sessionsList: document.getElementById("sessions-list"),
-  refreshSessionsBtn: document.getElementById("refresh-sessions-btn"),
-  feedStatus: document.getElementById("feed-status"),
-  eventFeed: document.getElementById("event-feed"),
-
-  threadBackBtn: document.getElementById("thread-back-btn"),
-  threadTitle: document.getElementById("thread-title"),
-  threadId: document.getElementById("thread-id"),
-  threadPhase: document.getElementById("thread-phase"),
-  threadWatchBtn: document.getElementById("thread-watch-btn"),
-  threadCallBtn: document.getElementById("thread-call-btn"),
-  threadApprovals: document.getElementById("thread-approvals"),
-  threadMessages: document.getElementById("thread-messages"),
-  threadForm: document.getElementById("thread-form"),
-  threadError: document.getElementById("thread-error"),
-  threadInput: document.getElementById("thread-input"),
-  threadSendBtn: document.getElementById("thread-send-btn"),
-
-  remoteAudio: document.getElementById("remote-audio"),
+  app: $("app"),
+  sseIndicator: $("sse-indicator"),
+  pushBtn: $("push-btn"),
+  pushBtnLabel: $("push-btn-label"),
+  toast: $("toast"),
+  viewCall: $("view-call"),
+  viewInbox: $("view-inbox"),
+  viewThread: $("view-thread"),
+  tabbar: $("tabbar"),
+  tabCall: $("tab-call"),
+  tabInbox: $("tab-inbox"),
+  tabCallLive: $("tab-call-live"),
+  tabInboxBadge: $("tab-inbox-badge"),
+  callApprovalBanner: $("call-approval-banner"),
+  callApprovalText: $("call-approval-text"),
+  callTargetSelect: $("call-target-select"),
+  callNotice: $("call-notice"),
+  callNoticeText: $("call-notice-text"),
+  callNoticeClose: $("call-notice-close"),
+  heroCallBtn: $("hero-call-btn"),
+  heroCallIcon: $("hero-call-icon"),
+  heroCallLabel: $("hero-call-label"),
+  heroCallTimer: $("hero-call-timer"),
+  callTitle: $("call-title"),
+  callSubtitle: $("call-subtitle"),
+  callControls: $("call-controls"),
+  muteBtn: $("mute-btn"),
+  muteIcon: $("mute-icon"),
+  muteLabel: $("mute-label"),
+  hangupBtn: $("hangup-btn"),
+  wakePill: $("wake-pill"),
+  icePill: $("ice-pill"),
+  callThreadLink: $("call-thread-link"),
+  inboxApprovalsSection: $("inbox-approvals-section"),
+  approvalsCount: $("approvals-count"),
+  approvalsList: $("approvals-list"),
+  sessionsCount: $("sessions-count"),
+  sessionsError: $("sessions-error"),
+  sessionsList: $("sessions-list"),
+  refreshSessionsBtn: $("refresh-sessions-btn"),
+  feedStatus: $("feed-status"),
+  eventFeed: $("event-feed"),
+  threadBackBtn: $("thread-back-btn"),
+  threadTitle: $("thread-title"),
+  threadId: $("thread-id"),
+  threadPhase: $("thread-phase"),
+  threadWatchBtn: $("thread-watch-btn"),
+  threadCallBtn: $("thread-call-btn"),
+  threadApprovals: $("thread-approvals"),
+  threadMessages: $("thread-messages"),
+  threadForm: $("thread-form"),
+  threadError: $("thread-error"),
+  threadInput: $("thread-input"),
+  threadSendBtn: $("thread-send-btn"),
+  remoteAudio: $("remote-audio"),
 };
 
 let toastTimer = null;
 let callTickTimer = null;
+
+function getMeta(sessionId) {
+  let m = state.meta.get(sessionId);
+  if (!m) {
+    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "" };
+    state.meta.set(sessionId, m);
+  }
+  return m;
+}
+
+const isCallable = (id) => Boolean(id && state.meta.get(id)?.callable);
+const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (ch) => HTML_ESC[ch]);
+const formatClock = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const basename = (path) => (path ? String(path).replace(/\/+$/, "").split("/").pop() || path : "");
+const findSession = (id) => state.sessions.find((s) => s.id === id) || null;
+const resolveHost = (id) => state.route.host || sessionHost(findSession(id));
 
 function showToast(message, kind = "info") {
   if (!message) return;
   dom.toast.textContent = message;
   dom.toast.dataset.kind = kind;
   dom.toast.hidden = false;
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    dom.toast.hidden = true;
-  }, 4200);
-}
-
-function escapeHtml(text) {
-  return String(text ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-function formatClock(ts) {
-  const d = new Date(ts);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { dom.toast.hidden = true; }, 4200);
 }
 
 function formatDuration(startedAt) {
   if (!startedAt) return "00:00";
   const sec = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
-  const m = String(Math.floor(sec / 60)).padStart(2, "0");
-  const s = String(sec % 60).padStart(2, "0");
-  return `${m}:${s}`;
-}
-
-function basename(path) {
-  if (!path) return "";
-  const parts = String(path).replace(/\/+$/, "").split("/");
-  return parts[parts.length - 1] || path;
-}
-
-function findSession(sessionId) {
-  return state.sessions.find((s) => s.id === sessionId) || null;
+  return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${String(sec % 60).padStart(2, "0")}`;
 }
 
 function sessionLabel(sessionId) {
   if (!sessionId) return "Panos";
   const s = findSession(sessionId);
-  if (s?.name) return s.name;
-  if (s?.cwd) return basename(s.cwd);
-  return `Session ${sessionId.slice(0, 8)}`;
+  return s?.name || (s?.cwd ? basename(s.cwd) : `Session ${sessionId.slice(0, 8)}`);
 }
 
 function parseRoute() {
-  const rawHash = (window.location.hash || "#call").replace(/^#/, "");
-  const [pathPart, queryPart = ""] = rawHash.split("?");
+  const [pathPart, queryPart = ""] = (window.location.hash || "#call").replace(/^#/, "").split("?");
   const params = new URLSearchParams(queryPart);
-  const view =
-    pathPart === "inbox" || pathPart === "thread" || pathPart === "call"
-      ? pathPart
-      : "call";
-  const session = params.get("session") || null;
-  const host = params.get("host") || null;
-  return { view, session, host };
-}
-
-function buildHash(view, session = null, host = null) {
-  const params = new URLSearchParams();
-  if (session) params.set("session", session);
-  if (host) params.set("host", host);
-  const qs = params.toString();
-  return `#${view}${qs ? `?${qs}` : ""}`;
+  const view = pathPart === "inbox" || pathPart === "thread" || pathPart === "call" ? pathPart : "call";
+  return { view, session: params.get("session") || null, host: params.get("host") || null };
 }
 
 function navigate(view, session = null, host = null) {
-  const next = buildHash(view, session, host);
-  if (window.location.hash !== next) {
-    window.location.hash = next;
-  } else {
-    applyRoute();
-  }
+  const params = new URLSearchParams();
+  if (session) params.set("session", session);
+  if (host) params.set("host", host);
+  const next = `#${view}${params.toString() ? `?${params}` : ""}`;
+  if (window.location.hash !== next) window.location.hash = next;
+  else applyRoute();
 }
 
 function getThread(sessionId) {
-  if (!state.threads.has(sessionId)) {
-    state.threads.set(sessionId, []);
-  }
+  if (!state.threads.has(sessionId)) state.threads.set(sessionId, []);
   return state.threads.get(sessionId);
+}
+
+function renderActiveView({ session = null, includeCall = false } = {}) {
+  if (includeCall && state.route.view === "call") renderCall();
+  if (state.route.view === "inbox") renderInbox();
+  if (state.route.view === "thread" && (!session || session === state.route.session)) renderThread();
 }
 
 const callController = new CallController({
@@ -206,20 +176,15 @@ const callController = new CallController({
     dom.app.style.setProperty("--audio-level", level.toFixed(3));
   },
 });
-
 state.call = callController.snapshot();
 
 function syncCallTimer() {
-  if (callTickTimer) {
-    clearInterval(callTickTimer);
-    callTickTimer = null;
-  }
+  clearInterval(callTickTimer);
+  callTickTimer = null;
   if (state.call?.state === "connected" && state.call.startedAt) {
     dom.heroCallTimer.textContent = formatDuration(state.call.startedAt);
     callTickTimer = setInterval(() => {
-      if (state.call?.state === "connected") {
-        dom.heroCallTimer.textContent = formatDuration(state.call.startedAt);
-      }
+      if (state.call?.state === "connected") dom.heroCallTimer.textContent = formatDuration(state.call.startedAt);
     }, 500);
   }
 }
@@ -227,88 +192,57 @@ function syncCallTimer() {
 function renderPushButton() {
   const { state: ps } = state.pushStatus;
   dom.pushBtn.dataset.state = ps;
-  if (ps === "enabled") {
-    dom.pushBtnLabel.textContent = "Alerts on";
-  } else if (ps === "denied") {
-    dom.pushBtnLabel.textContent = "Blocked";
-  } else if (ps === "ios-install") {
-    dom.pushBtnLabel.textContent = "Add to Home";
-  } else {
-    dom.pushBtnLabel.textContent = "Alerts";
-  }
+  dom.pushBtnLabel.textContent = PUSH_LABELS[ps] || "Alerts";
 }
 
 function renderSseStatus() {
   dom.sseIndicator.dataset.status = state.sseStatus;
-  const label =
-    state.sseStatus === "open"
-      ? "Live"
-      : state.sseStatus === "connecting"
-        ? "Connecting…"
-        : "Offline";
+  const label = SSE_LABELS[state.sseStatus] || "Offline";
   dom.sseIndicator.title = `Event stream: ${label}`;
   dom.feedStatus.textContent = label;
 }
 
 function callableSessions() {
-  const ids = Array.from(state.callable);
-  ids.sort((a, b) => {
-    const aw = state.watched.has(a) ? 1 : 0;
-    const bw = state.watched.has(b) ? 1 : 0;
-    if (aw !== bw) return bw - aw;
-    return (state.watchedAt.get(b) || 0) - (state.watchedAt.get(a) || 0);
-  });
-  return ids.map((id) => {
-    const s = findSession(id);
-    return {
-      id,
-      host: s ? sessionHost(s) : null,
-      label: sessionLabel(id),
-      displayHost: s?.host || "",
-    };
-  });
+  return [...state.meta.entries()]
+    .filter(([, m]) => m.callable)
+    .sort(([, a], [, b]) => Number(b.watched) - Number(a.watched) || b.watchedAt - a.watchedAt)
+    .map(([id]) => {
+      const s = findSession(id);
+      return { id, host: sessionHost(s), label: sessionLabel(id), displayHost: s?.host || "" };
+    });
 }
 
 function defaultCallableTarget() {
-  const list = callableSessions();
-  if (list.length === 0) return null;
-  const first = list[0];
-  return { session: first.id, host: first.host, label: first.label };
+  const first = callableSessions()[0];
+  return first ? { session: first.id, host: first.host, label: first.label } : null;
 }
 
 function syncIdleCallTarget() {
   if (callController.isActive()) return;
   const current = state.call?.target?.session || null;
-  if (current && state.callable.has(current)) return;
+  if (isCallable(current)) return;
   const fallback = defaultCallableTarget();
-  if (fallback) {
-    callController.setTarget(fallback);
-  } else if (current) {
-    callController.setTarget({ session: null, host: null, label: "No callable session" });
-  }
+  if (fallback) callController.setTarget(fallback);
+  else if (current) callController.setTarget({ session: null, host: null, label: "No callable session" });
 }
 
 function renderTargetSelect() {
   const list = callableSessions();
-  const currentTarget = state.call?.target;
-  const activeSession = currentTarget?.session || "";
+  const activeSession = state.call?.target?.session || "";
   if (list.length === 0) {
     dom.callTargetSelect.innerHTML = `<option value="">No callable session</option>`;
     dom.callTargetSelect.value = "";
     dom.callTargetSelect.disabled = true;
     return;
   }
-  const options = list.map((item) => {
-    const meta = item.displayHost ? ` (${item.displayHost})` : "";
-    return `<option value="${escapeHtml(item.id)}">${escapeHtml(item.label)}${escapeHtml(meta)}</option>`;
-  });
+  const options = list.map(
+    (item) => `<option value="${escapeHtml(item.id)}">${escapeHtml(item.label)}${escapeHtml(item.displayHost ? ` (${item.displayHost})` : "")}</option>`
+  );
   if (activeSession && !list.some((item) => item.id === activeSession)) {
-    options.push(
-      `<option value="${escapeHtml(activeSession)}">${escapeHtml(sessionLabel(activeSession))}</option>`
-    );
+    options.push(`<option value="${escapeHtml(activeSession)}">${escapeHtml(sessionLabel(activeSession))}</option>`);
   }
   dom.callTargetSelect.innerHTML = options.join("");
-  dom.callTargetSelect.value = state.callable.has(activeSession) ? activeSession : list[0].id;
+  dom.callTargetSelect.value = isCallable(activeSession) ? activeSession : list[0].id;
   dom.callTargetSelect.disabled = callController.isActive();
 }
 
@@ -316,19 +250,13 @@ function renderApprovalBadges() {
   const count = state.approvals.size + state.questions.size;
   dom.tabInboxBadge.textContent = String(count);
   dom.tabInboxBadge.hidden = count === 0;
-
   dom.callApprovalBanner.hidden = count === 0;
-  if (count > 0) {
-    if (state.approvals.size > 0) {
-      const first = state.approvals.values().next().value;
-      dom.callApprovalText.textContent =
-        count === 1
-          ? `Approval waiting · ${first.tool}`
-          : `${count} items waiting`;
-    } else {
-      dom.callApprovalText.textContent =
-        count === 1 ? "Question waiting" : `${count} questions waiting`;
-    }
+  if (count === 0) return;
+  if (state.approvals.size > 0) {
+    const first = state.approvals.values().next().value;
+    dom.callApprovalText.textContent = count === 1 ? `Approval waiting · ${first.tool}` : `${count} items waiting`;
+  } else {
+    dom.callApprovalText.textContent = count === 1 ? "Question waiting" : `${count} questions waiting`;
   }
 }
 
@@ -338,201 +266,121 @@ function renderCall() {
   dom.tabCallLive.hidden = !callController.isActive();
   renderTargetSelect();
 
+  dom.callNotice.hidden = !c.notice;
   if (c.notice) {
     dom.callNoticeText.textContent = c.notice;
     dom.callNotice.dataset.kind = c.noticeKind;
-    dom.callNotice.hidden = false;
-  } else {
-    dom.callNotice.hidden = true;
   }
 
   const targetSession = c.target.session;
-  const targetCallable = Boolean(targetSession && state.callable.has(targetSession));
+  const targetCallable = isCallable(targetSession);
   const label = targetSession ? sessionLabel(targetSession) : "No callable session";
   dom.callTitle.textContent = label;
 
   if (c.state === "idle") {
+    const anyWatched = [...state.meta.values()].some((m) => m.watched);
     dom.heroCallIcon.innerHTML = ICON_PHONE;
     dom.heroCallLabel.textContent = "Call";
     dom.heroCallTimer.hidden = true;
     dom.heroCallBtn.disabled = !targetCallable;
-    dom.heroCallBtn.setAttribute(
-      "aria-label",
-      targetCallable ? `Call ${label}` : "No callable session"
-    );
-    if (targetCallable) {
-      dom.callSubtitle.textContent = `Voice line · ${targetSession}`;
-    } else if (state.watched.size > 0) {
-      dom.callSubtitle.textContent =
-        "Watched session is uncallable. Type /attach pair in that terminal to reconnect.";
-    } else {
-      dom.callSubtitle.textContent =
-        "No callable session. Type /attach pair in a PanCode terminal and watch it in Inbox.";
-    }
+    dom.heroCallBtn.setAttribute("aria-label", targetCallable ? `Call ${label}` : "No callable session");
+    dom.callSubtitle.textContent = targetCallable
+      ? `Voice line · ${targetSession}`
+      : anyWatched
+        ? "Watched session is uncallable. Type /attach pair in that terminal to reconnect."
+        : "No callable session. Type /attach pair in a PanCode terminal and watch it in Inbox.";
     dom.callControls.hidden = true;
-  } else if (c.state === "connecting") {
-    dom.heroCallIcon.innerHTML = ICON_WAVE;
-    dom.heroCallLabel.textContent = "Connecting";
-    dom.heroCallTimer.hidden = true;
-    dom.heroCallBtn.disabled = false;
-    dom.heroCallBtn.setAttribute("aria-label", "Cancel call");
-    dom.callSubtitle.textContent = "Negotiating WebRTC audio…";
-    dom.callControls.hidden = false;
   } else {
     dom.heroCallIcon.innerHTML = ICON_WAVE;
-    dom.heroCallLabel.textContent = c.muted ? "Muted" : "Live";
-    dom.heroCallTimer.textContent = formatDuration(c.startedAt);
-    dom.heroCallTimer.hidden = false;
     dom.heroCallBtn.disabled = false;
-    dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
-    dom.callSubtitle.textContent = c.muted
-      ? "Microphone muted · Panos still speaking"
-      : "Listening · tap button or Hang up to end";
     dom.callControls.hidden = false;
+    if (c.state === "connecting") {
+      dom.heroCallLabel.textContent = "Connecting";
+      dom.heroCallTimer.hidden = true;
+      dom.heroCallBtn.setAttribute("aria-label", "Cancel call");
+      dom.callSubtitle.textContent = "Negotiating WebRTC audio…";
+    } else {
+      dom.heroCallLabel.textContent = c.muted ? "Muted" : "Live";
+      dom.heroCallTimer.textContent = formatDuration(c.startedAt);
+      dom.heroCallTimer.hidden = false;
+      dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
+      dom.callSubtitle.textContent = c.muted
+        ? "Microphone muted · Panos still speaking"
+        : "Listening · tap button or Hang up to end";
+    }
   }
 
   dom.muteBtn.setAttribute("aria-pressed", String(c.muted));
   dom.muteIcon.innerHTML = c.muted ? ICON_MIC_OFF : ICON_MIC;
   dom.muteLabel.textContent = c.muted ? "Unmute" : "Mute";
-
   dom.wakePill.hidden = !c.wakeLocked;
   dom.icePill.hidden = !callController.isActive();
-  if (callController.isActive()) {
-    dom.icePill.textContent = `ICE ${c.iceState}`;
-  }
-
+  if (callController.isActive()) dom.icePill.textContent = `ICE ${c.iceState}`;
   dom.callThreadLink.hidden = !targetSession;
 }
 
 function questionCardHtml(qEvent) {
   const busy = state.replying.has(qEvent.request_id);
+  const dis = busy ? "disabled" : "";
+  const id = escapeHtml(qEvent.request_id);
   const questions = Array.isArray(qEvent.questions) ? qEvent.questions : [];
-  const single = questions.length === 1;
+  const metaHtml = `<div class="approval-meta"><span>${escapeHtml(sessionLabel(qEvent.session))}</span></div>`;
 
-  if (single && questions[0]) {
+  if (questions.length === 1 && questions[0]) {
     const q = questions[0];
     const opts = Array.isArray(q.options) ? q.options : [];
     const optButtons =
       opts.length > 0 && !q.multi_select
         ? `<div class="approval-actions">${opts
-            .map(
-              (o) => `<button
-                type="button"
-                class="action-btn"
-                data-reply-option="${escapeHtml(o.label)}"
-                data-question-id="${escapeHtml(qEvent.request_id)}"
-                ${busy ? "disabled" : ""}
-              >${escapeHtml(o.label)}</button>`
-            )
+            .map((o) => `<button type="button" class="action-btn" data-reply-option="${escapeHtml(o.label)}" data-question-id="${id}" ${dis}>${escapeHtml(o.label)}</button>`)
             .join("")}</div>`
         : "";
     const freeForm =
       q.allow_free_text !== false || (q.multi_select && opts.length > 0)
-        ? `
-          <form class="composer-row" data-question-form="${escapeHtml(qEvent.request_id)}">
-            ${
-              q.multi_select && opts.length > 0
-                ? `<select class="target-select" name="opt_0" multiple aria-label="Select options" ${busy ? "disabled" : ""}>${opts
-                    .map((o) => `<option value="${escapeHtml(o.label)}">${escapeHtml(o.label)}</option>`)
-                    .join("")}</select>`
-                : ""
-            }
-            ${
-              q.allow_free_text !== false
-                ? `<input
-                    type="text"
-                    class="composer-input"
-                    name="text_0"
-                    placeholder="Type a reply…"
-                    aria-label="Reply to question"
-                    ${busy ? "disabled" : ""}
-                  />`
-                : ""
-            }
-            <button type="submit" class="btn-approve" ${busy ? "disabled" : ""}>Reply</button>
-          </form>
-        `
+        ? `<form class="composer-row" data-question-form="${id}">
+            ${q.multi_select && opts.length > 0 ? `<select class="target-select" name="opt_0" multiple aria-label="Select options" ${dis}>${opts.map((o) => `<option value="${escapeHtml(o.label)}">${escapeHtml(o.label)}</option>`).join("")}</select>` : ""}
+            ${q.allow_free_text !== false ? `<input type="text" class="composer-input" name="text_0" placeholder="Type a reply…" aria-label="Reply to question" ${dis} />` : ""}
+            <button type="submit" class="btn-approve" ${dis}>Reply</button>
+          </form>`
         : "";
-    return `
-      <article class="card approval-card" data-question-id="${escapeHtml(qEvent.request_id)}">
-        <div class="approval-top">
-          <span class="tool-badge">Question</span>
-          <span class="tier-pill tier-pill-voice">Voice or text</span>
-        </div>
-        <p class="approval-reason">${escapeHtml(q.question || "Question")}</p>
-        ${optButtons}
-        <div class="approval-meta">
-          <span>${escapeHtml(sessionLabel(qEvent.session))}</span>
-        </div>
-        ${freeForm}
-      </article>
-    `;
+    return `<article class="card approval-card" data-question-id="${id}">
+      <div class="approval-top"><span class="tool-badge">Question</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+      <p class="approval-reason">${escapeHtml(q.question || "Question")}</p>
+      ${optButtons}${metaHtml}${freeForm}
+    </article>`;
   }
 
   const fields = questions
     .map((q, idx) => {
       const opts = Array.isArray(q.options) ? q.options : [];
-      const selectEl =
-        opts.length > 0
-          ? `<select class="target-select" name="opt_${idx}" ${q.multi_select ? "multiple" : ""} aria-label="Options for question ${idx + 1}" ${busy ? "disabled" : ""}>
-              ${q.multi_select ? "" : `<option value="">Choose option…</option>`}
-              ${opts.map((o) => `<option value="${escapeHtml(o.label)}">${escapeHtml(o.label)}</option>`).join("")}
-            </select>`
-          : "";
+      const selectEl = opts.length
+        ? `<select class="target-select" name="opt_${idx}" ${q.multi_select ? "multiple" : ""} aria-label="Options for question ${idx + 1}" ${dis}>${q.multi_select ? "" : `<option value="">Choose option…</option>`}${opts.map((o) => `<option value="${escapeHtml(o.label)}">${escapeHtml(o.label)}</option>`).join("")}</select>`
+        : "";
       const inputEl =
         q.allow_free_text !== false
-          ? `<input
-              type="text"
-              class="composer-input"
-              name="text_${idx}"
-              placeholder="Answer ${idx + 1}…"
-              aria-label="Answer for question ${idx + 1}"
-              ${busy ? "disabled" : ""}
-            />`
+          ? `<input type="text" class="composer-input" name="text_${idx}" placeholder="Answer ${idx + 1}…" aria-label="Answer for question ${idx + 1}" ${dis} />`
           : "";
-      return `
-        <p class="approval-reason">${idx + 1}. ${escapeHtml(q.question || "Question")}</p>
-        ${selectEl}
-        ${inputEl}
-      `;
+      return `<p class="approval-reason">${idx + 1}. ${escapeHtml(q.question || "Question")}</p>${selectEl}${inputEl}`;
     })
     .join("");
 
-  return `
-    <article class="card approval-card" data-question-id="${escapeHtml(qEvent.request_id)}">
-      <div class="approval-top">
-        <span class="tool-badge">Questions (${questions.length})</span>
-        <span class="tier-pill tier-pill-voice">Voice or text</span>
-      </div>
-      <form class="stack" data-question-form="${escapeHtml(qEvent.request_id)}">
-        ${fields}
-        <div class="approval-meta">
-          <span>${escapeHtml(sessionLabel(qEvent.session))}</span>
-        </div>
-        <div class="approval-actions">
-          <button type="submit" class="btn-approve" ${busy ? "disabled" : ""}>Send all answers</button>
-        </div>
-      </form>
-    </article>
-  `;
+  return `<article class="card approval-card" data-question-id="${id}">
+    <div class="approval-top"><span class="tool-badge">Questions (${questions.length})</span><span class="tier-pill tier-pill-voice">Voice or text</span></div>
+    <form class="stack" data-question-form="${id}">${fields}${metaHtml}<div class="approval-actions"><button type="submit" class="btn-approve" ${dis}>Send all answers</button></div></form>
+  </article>`;
 }
 
 function approvalCardHtml(a) {
-  const busy = state.deciding.has(a.request_id);
-  const tierClass = a.voice_approvable ? "tier-pill-voice" : "tier-pill-tap";
-  const tierLabel = a.voice_approvable ? "Voice ok" : "Tap only";
-  const consequences =
-    a.consequence?.length > 0
-      ? `<ul class="consequence-list">${a.consequence
-          .map((c) => `<li>${escapeHtml(c)}</li>`)
-          .join("")}</ul>`
-      : "";
-
+  const dis = state.deciding.has(a.request_id) ? "disabled" : "";
+  const id = escapeHtml(a.request_id);
+  const consequences = a.consequence?.length
+    ? `<ul class="consequence-list">${a.consequence.map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>`
+    : "";
   return `
-    <article class="card approval-card" data-request-id="${escapeHtml(a.request_id)}">
+    <article class="card approval-card" data-request-id="${id}">
       <div class="approval-top">
         <span class="tool-badge">${escapeHtml(a.tool)}</span>
-        <span class="tier-pill ${tierClass}">${tierLabel}</span>
+        <span class="tier-pill ${a.voice_approvable ? "tier-pill-voice" : "tier-pill-tap"}">${a.voice_approvable ? "Voice ok" : "Tap only"}</span>
       </div>
       <p class="approval-reason">${escapeHtml(a.reason || "Action requires approval.")}</p>
       ${consequences}
@@ -541,188 +389,125 @@ function approvalCardHtml(a) {
         ${a.action_class ? `<span>· ${escapeHtml(a.action_class)}</span>` : ""}
       </div>
       <div class="approval-actions">
-        <button
-          type="button"
-          class="btn-deny"
-          data-decide="deny"
-          data-request-id="${escapeHtml(a.request_id)}"
-          ${busy ? "disabled" : ""}
-        >Deny</button>
-        <button
-          type="button"
-          class="btn-approve"
-          data-decide="approve"
-          data-request-id="${escapeHtml(a.request_id)}"
-          ${busy ? "disabled" : ""}
-        >Approve</button>
+        <button type="button" class="btn-deny" data-decide="deny" data-request-id="${id}" ${dis}>Deny</button>
+        <button type="button" class="btn-approve" data-decide="approve" data-request-id="${id}" ${dis}>Approve</button>
       </div>
     </article>
   `;
 }
 
+function feedSummary(ev) {
+  switch (ev.type) {
+    case "said": return ev.text;
+    case "phase": return `Phase → ${ev.phase}`;
+    case "approval": return `${ev.tool}: ${ev.reason}`;
+    case "approval_closed": return `Approval ${ev.status}`;
+    case "question": return ev.questions?.[0]?.question || "Question opened";
+    case "question_closed": return `Question ${ev.status}`;
+    case "run_event": return ev.summary || ev.kind;
+    case "watched": return `Connected as ${ev.role || "pair"}`;
+    case "manifest": return `Role updated: ${ev.role || ""}`;
+    case "closed": return `Line closed: ${ev.reason}`;
+    default: return "";
+  }
+}
+
 function renderInbox() {
-  const approvals = Array.from(state.approvals.values());
-  const questions = Array.from(state.questions.values());
+  const approvals = [...state.approvals.values()];
+  const questions = [...state.questions.values()];
   const pendingCount = approvals.length + questions.length;
   dom.inboxApprovalsSection.hidden = pendingCount === 0;
   dom.approvalsCount.textContent = String(pendingCount);
-  dom.approvalsList.innerHTML = [
-    ...approvals.map(approvalCardHtml),
-    ...questions.map(questionCardHtml),
-  ].join("");
+  dom.approvalsList.innerHTML = [...approvals.map(approvalCardHtml), ...questions.map(questionCardHtml)].join("");
 
   dom.sessionsCount.textContent = String(state.sessions.length);
-  if (state.sessionsError) {
-    dom.sessionsError.textContent = state.sessionsError;
-    dom.sessionsError.hidden = false;
-  } else {
-    dom.sessionsError.hidden = true;
-  }
+  dom.sessionsError.textContent = state.sessionsError;
+  dom.sessionsError.hidden = !state.sessionsError;
 
-  if (state.sessions.length === 0) {
-    dom.sessionsList.innerHTML = `
-      <div class="empty-card">
-        <span>No live PanCode sessions reported. Run /attach pair in a PanCode terminal to make a session callable.</span>
-      </div>
-    `;
-  } else {
-    dom.sessionsList.innerHTML = state.sessions
-      .map((s) => {
-        const title = s.name || basename(s.cwd) || s.id;
-        const phase = state.phases.get(s.id) || s.activity?.state || "";
-        const isWatched = state.watched.has(s.id) || Boolean(s.watched);
-        const isCallable = state.callable.has(s.id) || Boolean(s.callable);
-        const isClosedWatched = isWatched && !isCallable;
-        const isBusy = state.watchBusy.has(s.id);
-        const watchErr = state.watchErrors.get(s.id);
-        const host = sessionHost(s);
-        const hostAttr = host ? ` data-host="${escapeHtml(host)}"` : "";
-        const statusPill = isClosedWatched
-          ? `<span class="tier-pill tier-pill-tap">Uncallable</span>`
-          : phase
-            ? `<span class="phase-pill" data-phase="${escapeHtml(phase)}">${escapeHtml(phase)}</span>`
-            : "";
-        return `
-          <article class="card">
-            <div class="session-head">
-              <div style="min-width:0">
-                <div class="session-title">${escapeHtml(title)}</div>
-                ${s.cwd ? `<div class="session-cwd" title="${escapeHtml(s.cwd)}">${escapeHtml(s.cwd)}</div>` : ""}
-              </div>
-              ${statusPill}
-            </div>
-            <div class="session-meta">
-              <span>${escapeHtml(s.id)}</span>
-              ${s.host ? `<span>· ${escapeHtml(s.host)}</span>` : ""}
-              ${s.model ? `<span>· ${escapeHtml(s.model)}</span>` : ""}
-            </div>
-            ${
-              isClosedWatched
-                ? `<div class="inline-error">Line closed. Type /attach pair in that terminal to reconnect.</div>`
-                : ""
-            }
-            ${watchErr ? `<div class="inline-error">${escapeHtml(watchErr)}</div>` : ""}
-            <div class="session-actions">
-              <button
-                type="button"
-                class="action-btn ${isCallable ? "action-btn-watching" : ""}"
-                data-watch-session="${escapeHtml(s.id)}"${hostAttr}
-                ${isBusy ? "disabled" : ""}
-              >${isBusy ? "…" : isCallable ? "Watching" : isClosedWatched ? "Reconnect" : "Watch"}</button>
-              <button
-                type="button"
-                class="action-btn"
-                data-reply-session="${escapeHtml(s.id)}"${hostAttr}
-              >Reply</button>
-              <button
-                type="button"
-                class="action-btn action-btn-call"
-                data-call-session="${escapeHtml(s.id)}"${hostAttr}
-                ${isClosedWatched ? "disabled" : ""}
-              >Call</button>
-            </div>
-          </article>
-        `;
-      })
-      .join("");
-  }
+  dom.sessionsList.innerHTML =
+    state.sessions.length === 0
+      ? `<div class="empty-card"><span>No live PanCode sessions reported. Run /attach pair in a PanCode terminal to make a session callable.</span></div>`
+      : state.sessions
+          .map((s) => {
+            const m = state.meta.get(s.id);
+            const title = s.name || basename(s.cwd) || s.id;
+            const phase = m?.phase || s.activity?.state || "";
+            const isWatched = Boolean(m?.watched || s.watched);
+            const callable = Boolean(m?.callable || s.callable);
+            const closedWatched = isWatched && !callable;
+            const host = sessionHost(s);
+            const hostAttr = host ? ` data-host="${escapeHtml(host)}"` : "";
+            const statusPill = closedWatched
+              ? `<span class="tier-pill tier-pill-tap">Uncallable</span>`
+              : phase
+                ? `<span class="phase-pill" data-phase="${escapeHtml(phase)}">${escapeHtml(phase)}</span>`
+                : "";
+            return `
+              <article class="card">
+                <div class="session-head">
+                  <div style="min-width:0">
+                    <div class="session-title">${escapeHtml(title)}</div>
+                    ${s.cwd ? `<div class="session-cwd" title="${escapeHtml(s.cwd)}">${escapeHtml(s.cwd)}</div>` : ""}
+                  </div>
+                  ${statusPill}
+                </div>
+                <div class="session-meta">
+                  <span>${escapeHtml(s.id)}</span>
+                  ${s.host ? `<span>· ${escapeHtml(s.host)}</span>` : ""}
+                  ${s.model ? `<span>· ${escapeHtml(s.model)}</span>` : ""}
+                </div>
+                ${closedWatched ? `<div class="inline-error">Line closed. Type /attach pair in that terminal to reconnect.</div>` : ""}
+                ${m?.watchError ? `<div class="inline-error">${escapeHtml(m.watchError)}</div>` : ""}
+                <div class="session-actions">
+                  <button type="button" class="action-btn ${callable ? "action-btn-watching" : ""}" data-watch-session="${escapeHtml(s.id)}"${hostAttr} ${m?.watchBusy ? "disabled" : ""}>${m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch"}</button>
+                  <button type="button" class="action-btn" data-reply-session="${escapeHtml(s.id)}"${hostAttr}>Reply</button>
+                  <button type="button" class="action-btn action-btn-call" data-call-session="${escapeHtml(s.id)}"${hostAttr} ${closedWatched ? "disabled" : ""}>Call</button>
+                </div>
+              </article>
+            `;
+          })
+          .join("");
 
-  if (state.feed.length === 0) {
-    dom.eventFeed.innerHTML = `<div class="empty-card">Watch a session to stream Panos updates and approvals here.</div>`;
-  } else {
-    dom.eventFeed.innerHTML = state.feed
-      .map((ev) => {
-        let summary = "";
-        if (ev.type === "said") {
-          summary = ev.text;
-        } else if (ev.type === "phase") {
-          summary = `Phase → ${ev.phase}`;
-        } else if (ev.type === "approval") {
-          summary = `${ev.tool}: ${ev.reason}`;
-        } else if (ev.type === "approval_closed") {
-          summary = `Approval ${ev.status}`;
-        } else if (ev.type === "question") {
-          summary = ev.questions?.[0]?.question || "Question opened";
-        } else if (ev.type === "question_closed") {
-          summary = `Question ${ev.status}`;
-        } else if (ev.type === "run_event") {
-          summary = ev.summary || ev.kind;
-        } else if (ev.type === "watched") {
-          summary = `Connected as ${ev.role || "pair"}`;
-        } else if (ev.type === "manifest") {
-          summary = `Role updated: ${ev.role || ""}`;
-        } else if (ev.type === "closed") {
-          summary = `Line closed: ${ev.reason}`;
-        }
-        return `
-          <button
-            type="button"
-            class="feed-item"
-            data-feed-session="${escapeHtml(ev.session || "")}"
-          >
-            <span class="feed-item-top">
-              <span class="feed-tag" data-type="${escapeHtml(ev.type)}">${escapeHtml(ev.type.replace("_", " "))}</span>
-              <span>${escapeHtml(ev.session ? sessionLabel(ev.session) : "")} · ${formatClock(ev.ts)}</span>
-            </span>
-            <span class="feed-text">${escapeHtml(summary)}</span>
-          </button>
-        `;
-      })
-      .join("");
-  }
+  dom.eventFeed.innerHTML =
+    state.feed.length === 0
+      ? `<div class="empty-card">Watch a session to stream Panos updates and approvals here.</div>`
+      : state.feed
+          .map(
+            (ev) => `
+              <button type="button" class="feed-item" data-feed-session="${escapeHtml(ev.session || "")}">
+                <span class="feed-item-top">
+                  <span class="feed-tag" data-type="${escapeHtml(ev.type)}">${escapeHtml(ev.type.replace("_", " "))}</span>
+                  <span>${escapeHtml(ev.session ? sessionLabel(ev.session) : "")} · ${formatClock(ev.ts)}</span>
+                </span>
+                <span class="feed-text">${escapeHtml(feedSummary(ev))}</span>
+              </button>
+            `
+          )
+          .join("");
 }
 
 function renderThread() {
   const sid = state.route.session;
   if (!sid) return;
+  const m = state.meta.get(sid);
 
   dom.threadTitle.textContent = sessionLabel(sid);
   dom.threadId.textContent = sid;
 
-  const phase = state.phases.get(sid) || findSession(sid)?.activity?.state || "";
+  const phase = m?.phase || findSession(sid)?.activity?.state || "";
   dom.threadPhase.textContent = phase;
   dom.threadPhase.dataset.phase = phase;
   dom.threadPhase.hidden = !phase;
 
-  const isCallable = state.callable.has(sid);
-  const isClosedWatched = state.watched.has(sid) && !isCallable;
-  dom.threadWatchBtn.textContent = state.watchBusy.has(sid)
-    ? "…"
-    : isCallable
-      ? "Watching"
-      : isClosedWatched
-        ? "Reconnect"
-        : "Watch";
-  dom.threadWatchBtn.dataset.active = String(isCallable);
-  dom.threadWatchBtn.disabled = state.watchBusy.has(sid);
-  dom.threadCallBtn.disabled = isClosedWatched;
+  const callable = Boolean(m?.callable);
+  const closedWatched = Boolean(m?.watched) && !callable;
+  dom.threadWatchBtn.textContent = m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch";
+  dom.threadWatchBtn.dataset.active = String(callable);
+  dom.threadWatchBtn.disabled = Boolean(m?.watchBusy);
+  dom.threadCallBtn.disabled = closedWatched;
 
-  const sessionApprovals = Array.from(state.approvals.values()).filter(
-    (a) => a.session === sid
-  );
-  const sessionQuestions = Array.from(state.questions.values()).filter(
-    (q) => q.session === sid
-  );
+  const sessionApprovals = [...state.approvals.values()].filter((a) => a.session === sid);
+  const sessionQuestions = [...state.questions.values()].filter((q) => q.session === sid);
   dom.threadApprovals.hidden = sessionApprovals.length === 0 && sessionQuestions.length === 0;
   dom.threadApprovals.innerHTML = [
     ...sessionApprovals.map(approvalCardHtml),
@@ -731,21 +516,14 @@ function renderThread() {
 
   const messages = getThread(sid);
   if (messages.length === 0) {
-    dom.threadMessages.innerHTML = `
-      <div class="empty-card">
-        No messages yet. Say something to Panos or tap Watch to stream this session.
-      </div>
-    `;
+    dom.threadMessages.innerHTML = `<div class="empty-card">No messages yet. Say something to Panos or tap Watch to stream this session.</div>`;
   } else {
     dom.threadMessages.innerHTML = messages
-      .map((m) => {
-        if (m.role === "system") {
-          return `<div class="msg-system">${escapeHtml(m.text)}</div>`;
-        }
-        const cls =
-          m.role === "user" ? "msg msg-user" : m.kind === "note" ? "msg msg-note" : "msg msg-panos";
-        const sender = m.role === "user" ? "You" : m.kind === "note" ? "Panos · note" : "Panos";
-        return `<div class="${cls}"><span class="msg-body">${escapeHtml(m.text)}</span><span class="msg-meta">${sender} · ${formatClock(m.ts)}</span></div>`;
+      .map((msg) => {
+        if (msg.role === "system") return `<div class="msg-system">${escapeHtml(msg.text)}</div>`;
+        const cls = msg.role === "user" ? "msg msg-user" : msg.kind === "note" ? "msg msg-note" : "msg msg-panos";
+        const sender = msg.role === "user" ? "You" : msg.kind === "note" ? "Panos · note" : "Panos";
+        return `<div class="${cls}"><span class="msg-body">${escapeHtml(msg.text)}</span><span class="msg-meta">${sender} · ${formatClock(msg.ts)}</span></div>`;
       })
       .join("");
     dom.threadMessages.scrollTop = dom.threadMessages.scrollHeight;
@@ -754,35 +532,22 @@ function renderThread() {
 
 function applyRoute() {
   const route = parseRoute();
-  if (route.view === "thread" && !route.session) {
-    navigate("inbox");
-    return;
-  }
+  if (route.view === "thread" && !route.session) return navigate("inbox");
   state.route = route;
 
   dom.viewCall.hidden = route.view !== "call";
   dom.viewInbox.hidden = route.view !== "inbox";
   dom.viewThread.hidden = route.view !== "thread";
   dom.tabbar.hidden = route.view === "thread";
-
   dom.tabCall.setAttribute("aria-current", route.view === "call" ? "page" : "false");
   dom.tabInbox.setAttribute("aria-current", route.view === "inbox" ? "page" : "false");
 
   if (route.view === "call" && !callController.isActive()) {
-    if (route.session) {
-      const s = findSession(route.session);
-      const host = route.host || (s ? sessionHost(s) : null);
-      callController.setTarget({
-        session: route.session,
-        host,
-        label: sessionLabel(route.session),
-      });
-    } else {
-      const fallback = defaultCallableTarget();
-      callController.setTarget(
-        fallback || { session: null, host: null, label: "No callable session" }
-      );
-    }
+    callController.setTarget(
+      route.session
+        ? { session: route.session, host: resolveHost(route.session), label: sessionLabel(route.session) }
+        : defaultCallableTarget() || { session: null, host: null, label: "No callable session" }
+    );
   }
 
   if (route.view === "inbox") {
@@ -791,10 +556,7 @@ function applyRoute() {
   } else if (route.view === "thread") {
     dom.threadError.hidden = true;
     renderThread();
-    if (!state.callable.has(route.session)) {
-      const s = findSession(route.session);
-      handleWatch(route.session, route.host || (s ? sessionHost(s) : null), { silent: true });
-    }
+    if (!isCallable(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
   } else {
     renderCall();
   }
@@ -802,35 +564,24 @@ function applyRoute() {
 
 function handleEvent(ev) {
   if (ev.session && ev.type !== "closed") {
-    state.watched.add(ev.session);
-    state.callable.add(ev.session);
-    state.closeReasons.delete(ev.session);
-    state.watchErrors.delete(ev.session);
-    if (!state.watchedAt.has(ev.session)) {
-      state.watchedAt.set(ev.session, Date.now() / 1000);
-    }
+    const m = getMeta(ev.session);
+    m.watched = m.callable = true;
+    m.watchError = "";
+    if (!m.watchedAt) m.watchedAt = Date.now() / 1000;
   }
 
-  const isReplayedApproval =
-    ev.type === "approval" && ev.request_id && state.approvals.has(ev.request_id);
-  const isReplayedQuestion =
-    ev.type === "question" && ev.request_id && state.questions.has(ev.request_id);
-  if (!isReplayedApproval && !isReplayedQuestion) {
+  const replayed =
+    (ev.type === "approval" && ev.request_id && state.approvals.has(ev.request_id)) ||
+    (ev.type === "question" && ev.request_id && state.questions.has(ev.request_id));
+  if (!replayed) {
     state.feed.unshift(ev);
-    if (state.feed.length > MAX_FEED_ITEMS) {
-      state.feed.length = MAX_FEED_ITEMS;
-    }
+    if (state.feed.length > MAX_FEED_ITEMS) state.feed.length = MAX_FEED_ITEMS;
   }
 
   if (ev.type === "said" && ev.session) {
-    getThread(ev.session).push({
-      role: "panos",
-      kind: ev.kind,
-      text: ev.text,
-      ts: ev.ts,
-    });
+    getThread(ev.session).push({ role: "panos", kind: ev.kind, text: ev.text, ts: ev.ts });
   } else if (ev.type === "phase" && ev.session) {
-    state.phases.set(ev.session, ev.phase);
+    getMeta(ev.session).phase = ev.phase;
   } else if (ev.type === "approval" && ev.request_id) {
     state.approvals.set(ev.request_id, ev);
   } else if (ev.type === "approval_closed" && ev.request_id) {
@@ -842,17 +593,12 @@ function handleEvent(ev) {
     state.questions.delete(ev.request_id);
     state.replying.delete(ev.request_id);
   } else if (ev.type === "watched" && ev.session) {
-    state.watched.add(ev.session);
-    state.callable.add(ev.session);
-    if (typeof ev.watched_at === "number") {
-      state.watchedAt.set(ev.session, ev.watched_at);
-    }
-    state.closeReasons.delete(ev.session);
+    if (typeof ev.watched_at === "number") getMeta(ev.session).watchedAt = ev.watched_at;
   } else if (ev.type === "closed" && ev.session) {
-    state.watched.add(ev.session);
-    state.callable.delete(ev.session);
-    state.closeReasons.set(ev.session, ev.reason);
-    state.phases.delete(ev.session);
+    const m = getMeta(ev.session);
+    m.watched = true;
+    m.callable = false;
+    m.phase = "";
     getThread(ev.session).push({
       role: "system",
       text: `Line closed: ${ev.reason}. Type /attach pair in that terminal to reconnect.`,
@@ -862,112 +608,70 @@ function handleEvent(ev) {
 
   syncIdleCallTarget();
   renderApprovalBadges();
-  if (state.route.view === "call") renderCall();
-  if (state.route.view === "inbox") renderInbox();
-  if (state.route.view === "thread" && ev.session === state.route.session) renderThread();
+  renderActiveView({ session: ev.session, includeCall: true });
 }
 
 async function refreshSessions() {
   try {
-    const sessions = await listSessions();
-    state.sessions = sessions;
+    state.sessions = await listSessions();
     state.sessionsError = "";
-    const nextWatched = new Set();
-    const nextCallable = new Set();
-    for (const s of sessions) {
+    for (const m of state.meta.values()) m.watched = m.callable = false;
+    for (const s of state.sessions) {
+      const m = getMeta(s.id);
       if (s.watched) {
-        nextWatched.add(s.id);
-        if (typeof s.watched_at === "number") {
-          state.watchedAt.set(s.id, s.watched_at);
-        }
-        if (s.close_reason) {
-          state.closeReasons.set(s.id, s.close_reason);
-        } else {
-          state.closeReasons.delete(s.id);
-        }
+        m.watched = true;
+        if (typeof s.watched_at === "number") m.watchedAt = s.watched_at;
       }
-      if (s.callable) {
-        nextCallable.add(s.id);
-      }
+      if (s.callable) m.callable = true;
     }
-    state.watched = nextWatched;
-    state.callable = nextCallable;
   } catch (err) {
     state.sessionsError = err?.message || "Could not load sessions.";
   }
   syncIdleCallTarget();
   renderCall();
-  if (state.route.view === "inbox") renderInbox();
-  if (state.route.view === "thread") renderThread();
+  renderActiveView();
 }
 
 async function handleWatch(sessionId, host = null, { silent = false } = {}) {
-  if (!sessionId || state.watchBusy.has(sessionId)) return false;
-  state.watchBusy.add(sessionId);
-  state.watchErrors.delete(sessionId);
-  if (state.route.view === "inbox") renderInbox();
-  if (state.route.view === "thread") renderThread();
+  const m = sessionId ? getMeta(sessionId) : null;
+  if (!m || m.watchBusy) return false;
+  m.watchBusy = true;
+  m.watchError = "";
+  renderActiveView();
 
   let ok = false;
   try {
     await watchSession(sessionId, host);
-    state.watched.add(sessionId);
-    state.callable.add(sessionId);
-    state.watchedAt.set(sessionId, Date.now() / 1000);
-    state.closeReasons.delete(sessionId);
+    m.watched = m.callable = true;
+    m.watchedAt = Date.now() / 1000;
     ok = true;
     if (!silent) showToast(`Watching ${sessionLabel(sessionId)}`, "ok");
   } catch (err) {
-    const msg = err?.message || "Watch failed.";
-    state.watchErrors.set(sessionId, msg);
-    if (!silent) showToast(msg, "error");
+    m.watchError = err?.message || "Watch failed.";
+    if (!silent) showToast(m.watchError, "error");
   } finally {
-    state.watchBusy.delete(sessionId);
+    m.watchBusy = false;
     syncIdleCallTarget();
     renderCall();
-    if (state.route.view === "inbox") renderInbox();
-    if (state.route.view === "thread") renderThread();
+    renderActiveView();
   }
   return ok;
 }
 
-async function handleReplyQuestion(requestId, answers) {
-  if (!requestId || state.replying.has(requestId)) return;
-  state.replying.add(requestId);
-  if (state.route.view === "inbox") renderInbox();
-  if (state.route.view === "thread") renderThread();
-
+async function runCardAction(map, busySet, requestId, action, okMsg, failMsg) {
+  if (!requestId || busySet.has(requestId)) return;
+  busySet.add(requestId);
+  renderActiveView();
   try {
-    await replyQuestion(requestId, answers);
-    state.questions.delete(requestId);
-    showToast("Reply sent.", "ok");
+    await action();
+    map.delete(requestId);
+    showToast(okMsg, "ok");
   } catch (err) {
-    showToast(err?.message || "Could not submit reply.", "error");
+    showToast(err?.message || failMsg, "error");
   } finally {
-    state.replying.delete(requestId);
+    busySet.delete(requestId);
     renderApprovalBadges();
-    if (state.route.view === "inbox") renderInbox();
-    if (state.route.view === "thread") renderThread();
-  }
-}
-
-async function handleDecide(requestId, allow) {
-  if (!requestId || state.deciding.has(requestId)) return;
-  state.deciding.add(requestId);
-  if (state.route.view === "inbox") renderInbox();
-  if (state.route.view === "thread") renderThread();
-
-  try {
-    await decideApproval(requestId, allow);
-    state.approvals.delete(requestId);
-    showToast(allow ? "Approved." : "Denied.", "ok");
-  } catch (err) {
-    showToast(err?.message || "Could not submit decision.", "error");
-  } finally {
-    state.deciding.delete(requestId);
-    renderApprovalBadges();
-    if (state.route.view === "inbox") renderInbox();
-    if (state.route.view === "thread") renderThread();
+    renderActiveView();
   }
 }
 
@@ -979,7 +683,6 @@ async function handleSendThread(event) {
 
   dom.threadSendBtn.disabled = true;
   dom.threadError.hidden = true;
-
   const thread = getThread(sid);
   const entry = { role: "user", text, ts: Date.now() };
   thread.push(entry);
@@ -988,8 +691,7 @@ async function handleSendThread(event) {
   renderThread();
 
   try {
-    const s = findSession(sid);
-    await sayToSession(sid, text, state.route.host || (s ? sessionHost(s) : null));
+    await sayToSession(sid, text, resolveHost(sid));
   } catch (err) {
     const idx = thread.indexOf(entry);
     if (idx !== -1) thread.splice(idx, 1);
@@ -1004,20 +706,12 @@ async function handleSendThread(event) {
 
 // Event wiring
 dom.heroCallBtn.addEventListener("click", () => {
-  if (callController.isActive()) {
-    callController.hangup();
-    return;
-  }
+  if (callController.isActive()) return callController.hangup();
   const sid = dom.callTargetSelect.value || state.call?.target?.session || null;
-  if (!sid || !state.callable.has(sid)) return;
-  const s = findSession(sid);
-  const host = sid === state.route.session ? state.route.host || sessionHost(s) : sessionHost(s);
+  if (!isCallable(sid)) return;
+  const host = sid === state.route.session ? resolveHost(sid) : sessionHost(findSession(sid));
   // Start synchronously inside tap for iOS AudioContext + getUserMedia.
-  callController.start({
-    session: sid,
-    host,
-    label: sessionLabel(sid),
-  });
+  callController.start({ session: sid, host, label: sessionLabel(sid) });
 });
 
 dom.muteBtn.addEventListener("click", () => callController.toggleMute());
@@ -1029,13 +723,8 @@ dom.callTargetSelect.addEventListener("change", () => {
   if (callController.isActive()) return;
   const sid = dom.callTargetSelect.value || null;
   if (!sid) return;
-  const s = findSession(sid);
-  const host = sessionHost(s);
-  callController.setTarget({
-    session: sid,
-    host,
-    label: sessionLabel(sid),
-  });
+  const host = sessionHost(findSession(sid));
+  callController.setTarget({ session: sid, host, label: sessionLabel(sid) });
   navigate("call", sid, host);
 });
 
@@ -1044,7 +733,7 @@ dom.callThreadLink.addEventListener("click", () => {
   if (t?.session) navigate("thread", t.session, t.host);
 });
 
-dom.refreshSessionsBtn.addEventListener("click", () => refreshSessions());
+dom.refreshSessionsBtn.addEventListener("click", refreshSessions);
 
 dom.pushBtn.addEventListener("click", async () => {
   try {
@@ -1058,43 +747,25 @@ dom.pushBtn.addEventListener("click", async () => {
   }
 });
 
-// Delegated clicks for Inbox & Thread approval/question cards and session actions
 document.addEventListener("click", (event) => {
   const btn = event.target.closest("button");
   if (!btn) return;
-
-  if (btn.dataset.decide && btn.dataset.requestId) {
-    handleDecide(btn.dataset.requestId, btn.dataset.decide === "approve");
-    return;
-  }
-  if (btn.dataset.replyOption && btn.dataset.questionId) {
-    handleReplyQuestion(btn.dataset.questionId, [{ options: [btn.dataset.replyOption], text: "" }]);
-    return;
-  }
-  if (btn.dataset.watchSession) {
-    handleWatch(btn.dataset.watchSession, btn.dataset.host || null);
-    return;
-  }
-  if (btn.dataset.replySession) {
-    navigate("thread", btn.dataset.replySession, btn.dataset.host || null);
-    return;
-  }
-  if (btn.dataset.callSession) {
-    const sid = btn.dataset.callSession;
-    const host = btn.dataset.host || null;
-    if (state.callable.has(sid)) {
-      navigate("call", sid, host);
-    } else {
-      handleWatch(sid, host).then((ok) => {
-        if (ok) navigate("call", sid, host);
-      });
-    }
-    return;
-  }
-  if (btn.dataset.feedSession) {
-    const sid = btn.dataset.feedSession;
-    const s = findSession(sid);
-    navigate("thread", sid, s ? sessionHost(s) : null);
+  const d = btn.dataset;
+  if (d.decide && d.requestId) {
+    const allow = d.decide === "approve";
+    runCardAction(state.approvals, state.deciding, d.requestId, () => decideApproval(d.requestId, allow), allow ? "Approved." : "Denied.", "Could not submit decision.");
+  } else if (d.replyOption && d.questionId) {
+    runCardAction(state.questions, state.replying, d.questionId, () => replyQuestion(d.questionId, [{ options: [d.replyOption], text: "" }]), "Reply sent.", "Could not submit reply.");
+  } else if (d.watchSession) {
+    handleWatch(d.watchSession, d.host || null);
+  } else if (d.replySession) {
+    navigate("thread", d.replySession, d.host || null);
+  } else if (d.callSession) {
+    const host = d.host || null;
+    if (isCallable(d.callSession)) navigate("call", d.callSession, host);
+    else handleWatch(d.callSession, host).then((ok) => ok && navigate("call", d.callSession, host));
+  } else if (d.feedSession) {
+    navigate("thread", d.feedSession, sessionHost(findSession(d.feedSession)));
   }
 });
 
@@ -1105,37 +776,23 @@ document.addEventListener("submit", (event) => {
   const qid = form.dataset.questionForm;
   const qEvent = state.questions.get(qid);
   if (!qid || !qEvent) return;
-  const questions = Array.isArray(qEvent.questions) ? qEvent.questions : [];
-  const answers = questions.map((q, idx) => {
+  const answers = (qEvent.questions || []).map((_, idx) => {
     const sel = form.querySelector(`select[name="opt_${idx}"]`);
     const inp = form.querySelector(`input[name="text_${idx}"]`);
-    const options = sel
-      ? Array.from(sel.selectedOptions)
-          .map((o) => o.value)
-          .filter(Boolean)
-      : [];
-    const text = inp?.value?.trim() || "";
-    return { options, text };
+    return {
+      options: sel ? Array.from(sel.selectedOptions, (o) => o.value).filter(Boolean) : [],
+      text: inp?.value?.trim() || "",
+    };
   });
   if (answers.some((a) => a.options.length === 0 && !a.text)) {
-    showToast("Answer every question before sending.", "error");
-    return;
+    return showToast("Answer every question before sending.", "error");
   }
-  handleReplyQuestion(qid, answers);
+  runCardAction(state.questions, state.replying, qid, () => replyQuestion(qid, answers), "Reply sent.", "Could not submit reply.");
 });
 
 dom.threadBackBtn.addEventListener("click", () => navigate("inbox"));
-dom.threadWatchBtn.addEventListener("click", () => {
-  const sid = state.route.session;
-  const s = findSession(sid);
-  handleWatch(sid, state.route.host || (s ? sessionHost(s) : null));
-});
-dom.threadCallBtn.addEventListener("click", () => {
-  const sid = state.route.session;
-  const s = findSession(sid);
-  navigate("call", sid, state.route.host || (s ? sessionHost(s) : null));
-});
-
+dom.threadWatchBtn.addEventListener("click", () => handleWatch(state.route.session, resolveHost(state.route.session)));
+dom.threadCallBtn.addEventListener("click", () => navigate("call", state.route.session, resolveHost(state.route.session)));
 dom.threadForm.addEventListener("submit", handleSendThread);
 dom.threadInput.addEventListener("input", () => {
   dom.threadInput.style.height = "auto";
@@ -1151,21 +808,18 @@ dom.threadInput.addEventListener("keydown", (event) => {
 window.addEventListener("hashchange", applyRoute);
 
 if ("serviceWorker" in navigator) {
-  navigator.serviceWorker.addEventListener("message", (event) => {
-    const msg = event.data;
+  navigator.serviceWorker.addEventListener("message", ({ data: msg }) => {
     if (!msg) return;
     if (msg.type === "navigate" && msg.hash) {
       window.location.hash = msg.hash;
     } else if (msg.type === "approval_decided" && msg.request_id) {
       state.approvals.delete(msg.request_id);
       renderApprovalBadges();
-      if (state.route.view === "inbox") renderInbox();
-      if (state.route.view === "thread") renderThread();
+      renderActiveView();
     }
   });
 }
 
-// Boot
 async function boot() {
   registerServiceWorker();
   state.pushStatus = await getPushStatus();
@@ -1174,11 +828,10 @@ async function boot() {
   renderApprovalBadges();
   applyRoute();
   refreshSessions();
-  renderStartSession(document.getElementById("start-session"), async (target) => {
+  renderStartSession($("start-session"), async (target) => {
     await refreshSessions();
     if (await handleWatch(target.session_id)) navigate("thread", target.session_id);
   });
-
   connectEvents({
     onEvent: handleEvent,
     onStatus(status) {
@@ -1186,12 +839,7 @@ async function boot() {
       renderSseStatus();
     },
   });
-
-  setInterval(() => {
-    if (document.visibilityState === "visible") {
-      refreshSessions();
-    }
-  }, SESSION_POLL_MS);
+  setInterval(() => document.visibilityState === "visible" && refreshSessions(), SESSION_POLL_MS);
 }
 
 boot();

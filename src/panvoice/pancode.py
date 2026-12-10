@@ -75,28 +75,21 @@ async def list_sessions(host: str | None = None, pancode: str = "pancode") -> li
 
 
 def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:
-    wire_manifest = raw.get("manifest")
-    if isinstance(wire_manifest, dict):
-        cmds: set[str] = set()
-        for name in wire_manifest.get("commands", ()):
-            if name in ("approve", "deny"):
-                cmds.add("decide")
-            elif name in COMMANDS:
-                cmds.add(name)
-        instruction = str(wire_manifest.get("instruction", ""))
-        return Manifest(commands=frozenset(cmds), instruction=instruction)
+    if isinstance(wire := raw.get("manifest"), dict):
+        cmds = {
+            "decide" if name in ("approve", "deny") else name
+            for name in wire.get("commands", ())
+            if name in ("approve", "deny") or name in COMMANDS
+        }
+        return Manifest(commands=frozenset(cmds), instruction=str(wire.get("instruction", "")))
     return Manifest(commands=ROLE_COMMANDS.get(raw.get("role", ""), frozenset()))
 
 
 def _parse_question(raw: dict[str, Any]) -> Question:
-    options = tuple(
-        Option(label=str(opt["label"]), description=str(opt.get("description", "")))
-        for opt in (raw.get("options") or ())
-    )
     return Question(
         question=str(raw["question"]),
         header=str(raw.get("header", "")),
-        options=options,
+        options=tuple(Option(str(o["label"]), str(o.get("description", ""))) for o in (raw.get("options") or ())),
         allow_free_text=bool(raw.get("allowFreeText", True)),
         multi_select=bool(raw.get("multiSelect", False)),
     )
@@ -105,32 +98,24 @@ def _parse_question(raw: dict[str, Any]) -> Question:
 def _event(raw: dict[str, Any]) -> LineEvent | None:
     match raw.get("type"):
         case "block" if raw["block"]["kind"] in RELAYED_BLOCKS:
-            block = raw["block"]
-            return Said(text=block["text"], kind=block["kind"])
+            return Said(text=raw["block"]["text"], kind=raw["block"]["kind"])
         case "status":
             return Phase(raw["status"]["phase"])
         case "approval.open":
             r = raw["request"]
-            return ApprovalOpened(
-                Approval(r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ())))
-            )
+            return ApprovalOpened(Approval(r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ()))))
         case "approval.closed":
             return ApprovalClosed(raw["requestId"], raw["status"])
         case "question.open":
             r = raw["request"]
-            questions = tuple(_parse_question(q) for q in r.get("questions", ()))
-            return QuestionOpened(request_id=r["requestId"], questions=questions)
+            return QuestionOpened(r["requestId"], tuple(_parse_question(q) for q in r.get("questions", ())))
         case "question.closed":
-            return QuestionClosed(request_id=raw["requestId"], status=raw["status"])
+            return QuestionClosed(raw["requestId"], raw["status"])
         case "event":
             return RunEvent(kind=raw["kind"], payload=dict(raw.get("payload") or {}))
         case "bye":
             return Closed(raw["reason"])
     return None
-
-
-def _rejected_protocol_flag(stderr: str) -> bool:
-    return "--protocol" in stderr.lower()
 
 
 class AttachLine:
@@ -147,18 +132,11 @@ class AttachLine:
         self._hello: asyncio.Future[dict[str, Any]] | None = None
         self._reader: asyncio.Task[None] | None = None
         self._closed = False
-        self._reset_reply_queues()
-
-    def _reset_reply_queues(self) -> None:
-        self._replies = {
-            name: asyncio.Queue()
-            for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")
-        }
 
     async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
         self._closed = False
         self._events = asyncio.Queue()
-        self._reset_reply_queues()
+        self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")}
         self._proc = await asyncio.create_subprocess_exec(
             *command(self.target.host, args, self._pancode),
             stdin=asyncio.subprocess.PIPE,
@@ -175,7 +153,7 @@ class AttachLine:
         except LineError as exc:
             if self._reader is not None:
                 await self._reader
-            if not _rejected_protocol_flag(str(exc)):
+            if "--protocol" not in str(exc).lower():
                 raise
             # Older pancode installs exit with a usage error on --protocol before sending hello.
             hello = await self._spawn_and_hello(self._base_args)
@@ -191,48 +169,37 @@ class AttachLine:
 
     async def say(self, text: str) -> str:
         self._require("say")
-        reply = await self._send({"type": "say", "text": text})
-        return reply["detail"]
+        return (await self._send({"type": "say", "text": text}))["detail"]
 
     async def ask(self, question: str) -> str:
         self._require("ask")
         reply = await self._send({"type": "ask", "question": question})
         if reply.get("type") == "answer":
             status = reply.get("status")
-            if status == "answered":
-                return reply["text"]
-            if status == "aborted" and reply.get("text"):
+            if status == "answered" or (status == "aborted" and reply.get("text")):
                 return reply["text"]
             raise LineError(reply.get("reason") or f"ask {status}")
         raise LineError(reply.get("message", "unexpected ask response"))
 
     async def brief(self) -> str:
         self._require("brief")
-        reply = await self._send({"type": "brief"})
-        return reply["text"]
+        return (await self._send({"type": "brief"}))["text"]
 
     async def interrupt(self) -> str:
         self._require("interrupt")
-        reply = await self._send({"type": "interrupt"})
-        return reply["detail"]
+        return (await self._send({"type": "interrupt"}))["detail"]
 
     async def decide(self, request_id: str, allow: bool) -> str:
         self._require("decide")
-        reply = await self._send({"type": "approve" if allow else "deny", "requestId": request_id})
-        return reply["detail"]
+        return (await self._send({"type": "approve" if allow else "deny", "requestId": request_id}))["detail"]
 
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
         self._require("reply")
-        wire_answers: list[dict[str, Any]] = []
-        for answer in answers:
-            item: dict[str, Any] = {}
-            if answer.options:
-                item["options"] = list(answer.options)
-            if answer.text:
-                item["text"] = answer.text
-            wire_answers.append(item)
-        reply = await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers})
-        return reply["detail"]
+        wire_answers = [
+            {**({"options": list(a.options)} if a.options else {}), **({"text": a.text} if a.text else {})}
+            for a in answers
+        ]
+        return (await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers}))["detail"]
 
     async def events(self) -> AsyncIterator[LineEvent]:
         while True:

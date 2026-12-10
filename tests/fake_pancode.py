@@ -12,20 +12,23 @@ INSTRUCTION = "You are the voice of Panos. Relay, do not answer for it."
 def _commands_for(role: str, include_reply: bool) -> list[str]:
     cmds = ["hello", "brief"]
     if ROLE_RANK[role] >= ROLE_RANK["approver"]:
-        cmds.extend(["ask", "approve", "deny"])
-        if include_reply:
-            cmds.append("reply")
+        cmds.extend(["ask", "approve", "deny", *(["reply"] if include_reply else [])])
     if role == "pair":
         cmds.extend(["say", "interrupt"])
-    cmds.append("bye")
-    return cmds
+    return [*cmds, "bye"]
 
 
 def main() -> int:
     args = sys.argv[1:]
     if args[:2] == ["session", "list"]:
-        print(json.dumps({"sessions": []}), flush=True)
+        refuse_file = os.environ.get("FAKE_PANCODE_REFUSE_FILE")
+        sessions = [{"id": "s1", "state": "live", "attachAvailable": not Path(refuse_file).exists()}] if refuse_file else []
+        print(json.dumps({"sessions": sessions}), flush=True)
         return 0
+
+    if count_file := os.environ.get("FAKE_PANCODE_ATTACH_COUNT_FILE"):
+        with open(count_file, "a", encoding="utf-8") as f:
+            f.write("attach\n")
 
     if os.environ.get("FAKE_PANCODE_V1_ONLY") == "1" and "--protocol" in args:
         print("pancode session attach: unexpected flag: --protocol", file=sys.stderr, flush=True)
@@ -36,10 +39,7 @@ def main() -> int:
         print("pancode session attach: session is not open for attach", file=sys.stderr, flush=True)
         return 1
 
-    protocol = 1
-    if "--protocol" in args:
-        protocol = int(args[args.index("--protocol") + 1])
-
+    protocol = int(args[args.index("--protocol") + 1]) if "--protocol" in args else 1
     role = args[args.index("--role") + 1]
     ceiling = os.environ.get("FAKE_PANCODE_CEILING", "approver")
     granted = role if ROLE_RANK[role] <= ROLE_RANK[ceiling] else ceiling
@@ -57,40 +57,9 @@ def main() -> int:
     out({"type": "status", "status": {"phase": "streaming"}})
     out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
     out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
-    out(
-        {
-            "type": "approval.open",
-            "request": {
-                "requestId": "r1",
-                "tool": "bash",
-                "actionClass": "git_destructive",
-                "origin": {"kind": "main"},
-                "reason": "git reset --hard",
-                "consequence": ["Discards local changes."],
-            },
-        }
-    )
+    out({"type": "approval.open", "request": {"requestId": "r1", "tool": "bash", "actionClass": "git_destructive", "origin": {"kind": "main"}, "reason": "git reset --hard", "consequence": ["Discards local changes."]}})
     if protocol >= 2 and include_reply:
-        out(
-            {
-                "type": "question.open",
-                "request": {
-                    "requestId": "q1",
-                    "questions": [
-                        {
-                            "question": "Which branch should I target?",
-                            "header": "Target",
-                            "options": [
-                                {"label": "main", "description": "Default branch"},
-                                {"label": "dev", "description": "Integration branch"},
-                            ],
-                            "allowFreeText": True,
-                            "multiSelect": False,
-                        }
-                    ],
-                },
-            }
-        )
+        out({"type": "question.open", "request": {"requestId": "q1", "questions": [{"question": "Which branch should I target?", "header": "Target", "options": [{"label": "main", "description": "Default branch"}, {"label": "dev", "description": "Integration branch"}], "allowFreeText": True, "multiSelect": False}]}})
     if protocol >= 2 and emit_events:
         out({"type": "event", "kind": "run.completed", "payload": {"runId": "run-1", "agentId": "worker-1", "outcome": "succeeded"}})
         out({"type": "event", "kind": "run.failed", "payload": {"runId": "run-2", "agentId": "worker-2", "reason": "timeout"}})
@@ -112,10 +81,7 @@ def main() -> int:
             else:
                 out({"type": "answer", "status": "answered", "text": f"Answer: {cmd['question']}", "truncated": False})
         elif t == "interrupt" and protocol >= 2:
-            if granted != "pair":
-                out({"type": "error", "code": "forbidden", "message": "your role cannot interrupt", "command": "interrupt"})
-            else:
-                out({"type": "ok", "command": "interrupt", "detail": "cancelled"})
+            out({"type": "ok", "command": "interrupt", "detail": "cancelled"} if granted == "pair" else {"type": "error", "code": "forbidden", "message": "your role cannot interrupt", "command": "interrupt"})
         elif t == "say":
             if granted != "pair":
                 out({"type": "error", "code": "forbidden", "message": "your role cannot say", "command": "say"})
@@ -123,25 +89,13 @@ def main() -> int:
                 out({"type": "ok", "command": "say", "detail": "turn"})
                 if cmd["text"] == "downgrade" and protocol >= 2:
                     granted = "observer"
-                    out(
-                        {
-                            "type": "role",
-                            "role": granted,
-                            "manifest": {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION},
-                        }
-                    )
+                    out({"type": "role", "role": granted, "manifest": {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}})
                 elif cmd["text"] == "close_me":
                     out({"type": "bye", "reason": "operator closed"})
                     break
         elif t in ("approve", "deny"):
             out({"type": "ok", "command": t, "detail": "answered", "requestId": cmd["requestId"]})
-            out(
-                {
-                    "type": "approval.closed",
-                    "requestId": cmd["requestId"],
-                    "status": "granted" if t == "approve" else "denied",
-                }
-            )
+            out({"type": "approval.closed", "requestId": cmd["requestId"], "status": "granted" if t == "approve" else "denied"})
         elif t == "reply" and protocol >= 2:
             if include_reply and ROLE_RANK[granted] >= ROLE_RANK["approver"]:
                 out({"type": "ok", "command": "reply", "detail": "answered", "requestId": cmd["requestId"]})

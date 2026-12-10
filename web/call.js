@@ -13,7 +13,7 @@ export class CallController {
     this._state = "idle";
     this._muted = false;
     this._startedAt = null;
-    this._target = { session: null, host: null, label: "Panos" };
+    this._target = { session: null, host: null, label: "No callable session" };
     this._wakeLocked = false;
     this._notice = "";
     this._noticeKind = "info";
@@ -35,25 +35,16 @@ export class CallController {
     this._pendingCandidates = [];
     this._wakeLock = null;
 
-    this._handleVisibilityChange = () => {
+    document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "hidden" && this.isActive()) {
-        this.hangup({
-          notice: "Call ended because PanVoice moved to the background.",
-          noticeKind: "warn",
-        });
+        this.hangup({ notice: "Call ended because PanVoice moved to the background.", noticeKind: "warn" });
       }
-    };
-    this._handlePageHide = () => {
+    });
+    window.addEventListener("pagehide", () => {
       if (this.isActive()) {
-        this.hangup({
-          notice: "Call ended because the page closed.",
-          noticeKind: "warn",
-        });
+        this.hangup({ notice: "Call ended because the page closed.", noticeKind: "warn" });
       }
-    };
-
-    document.addEventListener("visibilitychange", this._handleVisibilityChange);
-    window.addEventListener("pagehide", this._handlePageHide);
+    });
   }
 
   isActive() {
@@ -77,7 +68,7 @@ export class CallController {
     this._target = {
       session: target?.session || null,
       host: target?.host || null,
-      label: target?.label || (target?.session ? `Session ${target.session}` : "Panos"),
+      label: target?.label || (target?.session ? `Session ${target.session}` : "No callable session"),
     };
     this._emit();
   }
@@ -89,26 +80,24 @@ export class CallController {
     this._emit();
   }
 
-  /**
-   * Must be called directly inside a user tap/click handler so iOS Safari
-   * starts AudioContext and getUserMedia in the same user gesture turn.
-   */
+  _failNotice(notice, noticeKind) {
+    this._notice = notice;
+    this._noticeKind = noticeKind;
+    this._emit();
+  }
+
+  // Must run synchronously inside a user tap handler for iOS Safari AudioContext + getUserMedia.
   start(target = null) {
     if (this.isActive()) return;
     if (target) this.setTarget(target);
-
     if (!this._target.session) {
-      this._notice = "Select a callable session first. Type /attach pair in its terminal and watch it in Inbox.";
-      this._noticeKind = "warn";
-      this._emit();
-      return;
+      return this._failNotice(
+        "Select a callable session first. Type /attach pair in its terminal and watch it in Inbox.",
+        "warn"
+      );
     }
-
     if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
-      this._notice = "Microphone or WebRTC is unavailable in this browser context (HTTPS required).";
-      this._noticeKind = "error";
-      this._emit();
-      return;
+      return this._failNotice("Microphone or WebRTC is unavailable in this browser context (HTTPS required).", "error");
     }
 
     const token = ++this._token;
@@ -120,17 +109,11 @@ export class CallController {
     this._iceState = "new";
     this._emit();
 
-    // iOS Safari requires AudioContext creation/resume and getUserMedia
-    // to begin synchronously in the same tap before any await.
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (AudioCtx) {
       try {
-        if (!this._audioCtx || this._audioCtx.state === "closed") {
-          this._audioCtx = new AudioCtx();
-        }
-        if (this._audioCtx.state === "suspended") {
-          this._audioCtx.resume().catch(() => {});
-        }
+        if (!this._audioCtx || this._audioCtx.state === "closed") this._audioCtx = new AudioCtx();
+        if (this._audioCtx.state === "suspended") this._audioCtx.resume().catch(() => {});
       } catch {
         this._audioCtx = null;
       }
@@ -143,14 +126,9 @@ export class CallController {
     }
 
     const mediaPromise = navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      },
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       video: false,
     });
-
     this._acquireWakeLock(token);
     this._connect(token, mediaPromise);
   }
@@ -161,14 +139,9 @@ export class CallController {
       stream = await mediaPromise;
     } catch (err) {
       if (token !== this._token) return;
-      const msg =
-        err?.name === "NotAllowedError"
-          ? "Microphone access was denied."
-          : err?.message || "Could not open microphone.";
-      this.hangup({ notice: msg, noticeKind: "error" });
-      return;
+      const msg = err?.name === "NotAllowedError" ? "Microphone access was denied." : err?.message || "Could not open microphone.";
+      return this.hangup({ notice: msg, noticeKind: "error" });
     }
-
     if (token !== this._token) {
       stream.getTracks().forEach((t) => t.stop());
       return;
@@ -181,18 +154,11 @@ export class CallController {
     this._pendingCandidates = [];
 
     // Audio must be transceiver 0 (sendrecv) for pipecat SmallWebRTCConnection.
-    for (const track of stream.getAudioTracks()) {
-      pc.addTrack(track, stream);
-    }
+    for (const track of stream.getAudioTracks()) pc.addTrack(track, stream);
 
-    // SmallWebRTCConnection uses data-channel "ping" frames for liveness and
-    // sends signalling messages such as peerLeft over this channel.
     const dc = pc.createDataChannel("chat", { ordered: true });
     this._dc = dc;
-    dc.onopen = () => {
-      if (token !== this._token) return;
-      this._startPinging(token);
-    };
+    dc.onopen = () => token === this._token && this._startPinging(token);
     dc.onmessage = (ev) => {
       if (token !== this._token || typeof ev.data !== "string") return;
       try {
@@ -200,9 +166,7 @@ export class CallController {
         if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
           this.hangup({ notice: "Panos ended the call.", noticeKind: "info", notifyPeer: false });
         }
-      } catch {
-        // Ignore non-JSON channel messages.
-      }
+      } catch {}
     };
 
     pc.ontrack = (event) => {
@@ -216,17 +180,13 @@ export class CallController {
     };
 
     pc.onicecandidate = (event) => {
-      if (token !== this._token) return;
-      // pipecat IceCandidate requires non-null sdp_mid (str) and sdp_mline_index (int).
-      if (!event.candidate || !event.candidate.candidate) return;
+      if (token !== this._token || !event.candidate?.candidate) return;
       this._pendingCandidates.push({
         candidate: event.candidate.candidate,
         sdp_mid: event.candidate.sdpMid ?? "",
         sdp_mline_index: event.candidate.sdpMLineIndex ?? 0,
       });
-      if (this._pcId) {
-        this._scheduleIceFlush(token);
-      }
+      if (this._pcId) this._scheduleIceFlush(token);
     };
 
     pc.oniceconnectionstatechange = () => {
@@ -239,14 +199,15 @@ export class CallController {
       if (token !== this._token) return;
       const cs = pc.connectionState;
       if (cs === "connected") {
-        this._clearDisconnectTimer();
+        clearTimeout(this._disconnectTimer);
+        this._disconnectTimer = null;
         if (this._state !== "connected") {
           this._state = "connected";
           this._startedAt = Date.now();
           this._emit();
         }
       } else if (cs === "disconnected") {
-        this._clearDisconnectTimer();
+        clearTimeout(this._disconnectTimer);
         this._disconnectTimer = setTimeout(() => {
           if (token === this._token && this._pc?.connectionState === "disconnected") {
             this.hangup({ notice: "Call disconnected.", noticeKind: "warn" });
@@ -274,32 +235,24 @@ export class CallController {
         host: this._target.host,
       });
       if (token !== this._token) return;
+      if (!answer?.sdp || !answer?.type) throw new Error("Server returned an invalid WebRTC answer.");
 
-      if (!answer?.sdp || !answer?.type) {
-        throw new Error("Server returned an invalid WebRTC answer.");
-      }
       this._pcId = answer.pc_id || null;
       await pc.setRemoteDescription({ type: answer.type, sdp: answer.sdp });
-      if (token !== this._token) return;
-
-      if (this._pcId && this._pendingCandidates.length > 0) {
+      if (token === this._token && this._pcId && this._pendingCandidates.length > 0) {
         this._flushIceCandidates(token);
       }
     } catch (err) {
-      if (token !== this._token) return;
-      this.hangup({
-        notice: err?.message || "Failed to connect call.",
-        noticeKind: "error",
-      });
+      if (token === this._token) {
+        this.hangup({ notice: err?.message || "Failed to connect call.", noticeKind: "error" });
+      }
     }
   }
 
   toggleMute() {
     if (!this._localStream || !this.isActive()) return;
     this._muted = !this._muted;
-    for (const track of this._localStream.getAudioTracks()) {
-      track.enabled = !this._muted;
-    }
+    for (const track of this._localStream.getAudioTracks()) track.enabled = !this._muted;
     this._emit();
   }
 
@@ -308,53 +261,23 @@ export class CallController {
     this._clearTimers();
     this._stopMeter();
 
-    const dc = this._dc;
-    const pc = this._pc;
-    const localStream = this._localStream;
-    this._dc = null;
-    this._pc = null;
-    this._pcId = null;
+    const { _dc: dc, _pc: pc, _localStream: localStream } = this;
+    this._dc = this._pc = this._pcId = this._localStream = null;
     this._pendingCandidates = [];
-    this._localStream = null;
 
     if (pc) {
-      pc.onicecandidate = null;
-      pc.ontrack = null;
-      pc.onconnectionstatechange = null;
-      pc.oniceconnectionstatechange = null;
+      pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
     }
 
     const closeTransport = () => {
-      if (dc) {
-        try {
-          dc.close();
-        } catch {
-          // Ignore already-closed channel.
-        }
-      }
-      if (pc) {
-        try {
-          pc.close();
-        } catch {
-          // Ignore close errors.
-        }
-      }
-      if (localStream) {
-        localStream.getTracks().forEach((t) => t.stop());
-      }
+      try { dc?.close(); } catch {}
+      try { pc?.close(); } catch {}
+      localStream?.getTracks().forEach((t) => t.stop());
     };
 
     if (notifyPeer && dc?.readyState === "open") {
-      if (localStream) {
-        for (const track of localStream.getAudioTracks()) {
-          track.enabled = false;
-        }
-      }
-      try {
-        dc.send(JSON.stringify({ type: "hangup" }));
-      } catch {
-        // Channel closing.
-      }
+      localStream?.getAudioTracks().forEach((t) => { t.enabled = false; });
+      try { dc.send(JSON.stringify({ type: "hangup" })); } catch {}
       setTimeout(closeTransport, 80);
     } else {
       closeTransport();
@@ -364,7 +287,6 @@ export class CallController {
       this._audioEl.pause();
       this._audioEl.srcObject = null;
     }
-
     this._releaseWakeLock();
 
     this._state = "idle";
@@ -378,14 +300,10 @@ export class CallController {
   }
 
   _startPinging(token) {
-    if (this._pingTimer) clearInterval(this._pingTimer);
+    clearInterval(this._pingTimer);
     const sendPing = () => {
       if (token !== this._token || this._dc?.readyState !== "open") return;
-      try {
-        this._dc.send(`ping:${Date.now()}`);
-      } catch {
-        // Channel closing.
-      }
+      try { this._dc.send(`ping:${Date.now()}`); } catch {}
     };
     sendPing();
     this._pingTimer = setInterval(sendPing, PING_INTERVAL_MS);
@@ -402,21 +320,14 @@ export class CallController {
   async _flushIceCandidates(token) {
     if (token !== this._token || !this._pcId || this._pendingCandidates.length === 0) return;
     const batch = this._pendingCandidates.splice(0, this._pendingCandidates.length);
-    try {
-      await patchOffer(this._pcId, batch);
-    } catch {
-      // Trickle ICE errors are non-fatal if another candidate path succeeds.
-    }
+    try { await patchOffer(this._pcId, batch); } catch {}
   }
 
   async _acquireWakeLock(token) {
     if (!navigator.wakeLock?.request) return;
     try {
       const sentinel = await navigator.wakeLock.request("screen");
-      if (token !== this._token) {
-        sentinel.release().catch(() => {});
-        return;
-      }
+      if (token !== this._token) return sentinel.release().catch(() => {});
       this._wakeLock = sentinel;
       this._wakeLocked = true;
       sentinel.addEventListener("release", () => {
@@ -433,8 +344,8 @@ export class CallController {
   }
 
   _releaseWakeLock() {
-    if (!this._wakeLock) return;
     const sentinel = this._wakeLock;
+    if (!sentinel) return;
     this._wakeLock = null;
     this._wakeLocked = false;
     sentinel.release().catch(() => {});
@@ -464,51 +375,29 @@ export class CallController {
             const v = (this._analyserData[i] - 128) / 128;
             sum += v * v;
           }
-          const rms = Math.sqrt(sum / this._analyserData.length);
-          this._onLevel(Math.min(1, rms * 3.8));
+          this._onLevel(Math.min(1, Math.sqrt(sum / this._analyserData.length) * 3.8));
           this._rafId = requestAnimationFrame(tick);
         };
         this._rafId = requestAnimationFrame(tick);
       }
-    } catch {
-      // Metering is decorative; never fail a call over AudioContext wiring.
-    }
+    } catch {}
   }
 
   _stopMeter() {
-    if (this._rafId) {
-      cancelAnimationFrame(this._rafId);
-      this._rafId = null;
-    }
+    cancelAnimationFrame(this._rafId);
+    this._rafId = null;
     for (const src of this._meterSources) {
-      try {
-        src.disconnect();
-      } catch {
-        // Ignore disconnect errors.
-      }
+      try { src.disconnect(); } catch {}
     }
     this._meterSources = [];
-    this._analyser = null;
-    this._analyserData = null;
-  }
-
-  _clearDisconnectTimer() {
-    if (this._disconnectTimer) {
-      clearTimeout(this._disconnectTimer);
-      this._disconnectTimer = null;
-    }
+    this._analyser = this._analyserData = null;
   }
 
   _clearTimers() {
-    this._clearDisconnectTimer();
-    if (this._pingTimer) {
-      clearInterval(this._pingTimer);
-      this._pingTimer = null;
-    }
-    if (this._iceTimer) {
-      clearTimeout(this._iceTimer);
-      this._iceTimer = null;
-    }
+    clearTimeout(this._disconnectTimer);
+    clearInterval(this._pingTimer);
+    clearTimeout(this._iceTimer);
+    this._disconnectTimer = this._pingTimer = this._iceTimer = null;
   }
 
   _emit() {

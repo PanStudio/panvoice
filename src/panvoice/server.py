@@ -6,10 +6,9 @@ import json
 import logging
 import os
 import socket
-import tempfile
 import time
-from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,11 +25,13 @@ from pipecat.transports.smallwebrtc.request_handler import (
 )
 from pydantic import AliasChoices, BaseModel, Field
 
+from panvoice import acp
 from panvoice.line import (
     Answer,
     ApprovalClosed,
     ApprovalOpened,
     Closed,
+    Line,
     LineError,
     LineEvent,
     Manifest,
@@ -43,10 +44,8 @@ from panvoice.line import (
     Target,
     voice_approvable,
 )
-from panvoice import acp
-from panvoice.line import Line
 from panvoice.pancode import AttachLine, list_sessions
-from panvoice.push import PushService
+from panvoice.push import PushService, write_private_file
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +57,7 @@ _NO_AUTH_DETAIL = (
 
 
 def _parse_csv_env(name: str) -> list[str]:
-    raw = os.environ.get(name, "")
-    return [part.strip() for part in raw.split(",") if part.strip()]
+    return [part.strip() for part in os.environ.get(name, "").split(",") if part.strip()]
 
 
 def _dev_loopback_enabled() -> bool:
@@ -71,35 +69,13 @@ def _pancode_bin() -> str:
 
 
 def _rewatch_interval_secs() -> float:
-    raw = os.environ.get("PANVOICE_REWATCH_SECS", "5.0")
     try:
-        return max(0.05, float(raw))
+        return max(0.05, float(os.environ.get("PANVOICE_REWATCH_SECS", "5.0")))
     except ValueError:
         return 5.0
 
 
-def _write_private_json(path: Path, data: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    encoded = json.dumps(data, indent=2).encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(encoded)
-            f.flush()
-        os.replace(tmp_name, path)
-        os.chmod(path, 0o600)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-
-
 def _make_line(session: str, host: str | None, pancode: str) -> Line:
-    """The line that serves a session: PanVoice-owned ACP sessions live in-process, the rest are PanCode."""
     if host is None and acp.has_session(session):
         return acp.open_line(Target(session, agent="acp"))
     return AttachLine(Target(session, host), role="pair", label="panvoice", pancode=pancode)
@@ -108,8 +84,7 @@ def _make_line(session: str, host: str | None, pancode: str) -> Line:
 def _normalize_host(host: str | None) -> str | None:
     if not host or host == "local":
         return None
-    configured = set(_parse_csv_env("PANVOICE_HOSTS"))
-    if host == _LOCAL_HOSTNAME and host not in configured:
+    if host == _LOCAL_HOSTNAME and host not in set(_parse_csv_env("PANVOICE_HOSTS")):
         return None
     return host
 
@@ -152,28 +127,22 @@ class IdentityMiddleware:
         allowed = set(_parse_csv_env("PANVOICE_ALLOW"))
         dev = _dev_loopback_enabled()
         if not allowed and not dev:
-            response = JSONResponse({"detail": _NO_AUTH_DETAIL}, status_code=403)
-            await response(scope, receive, send)
+            await JSONResponse({"detail": _NO_AUTH_DETAIL}, status_code=403)(scope, receive, send)
             return
 
-        login: str | None = None
-        for name, value in scope.get("headers", ()):
-            if name.lower() == b"tailscale-user-login":
-                login = value.decode("latin-1").strip()
-                break
-
+        login = next(
+            (v.decode("latin-1").strip() for k, v in scope.get("headers", ()) if k.lower() == b"tailscale-user-login"),
+            None,
+        )
         if login is not None:
             authorized = bool(login) and login in allowed
         else:
             client = scope.get("client")
-            client_host = client[0] if client else None
-            authorized = dev and _is_loopback(client_host)
+            authorized = dev and _is_loopback(client[0] if client else None)
 
         if not authorized:
-            response = JSONResponse({"detail": "forbidden"}, status_code=403)
-            await response(scope, receive, send)
+            await JSONResponse({"detail": "forbidden"}, status_code=403)(scope, receive, send)
             return
-
         await self.app(scope, receive, send)
 
 
@@ -186,60 +155,30 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
             return {"type": "phase", **base, "phase": phase}
         case ApprovalOpened(approval=a):
             return {
-                "type": "approval",
-                **base,
-                "request_id": a.request_id,
-                "tool": a.tool,
-                "action_class": a.action_class,
-                "reason": a.reason,
-                "consequence": list(a.consequence),
-                "voice_approvable": voice_approvable(a),
+                "type": "approval", **base, "request_id": a.request_id, "tool": a.tool,
+                "action_class": a.action_class, "reason": a.reason,
+                "consequence": list(a.consequence), "voice_approvable": voice_approvable(a),
             }
         case ApprovalClosed(request_id=request_id, status=status):
-            return {
-                "type": "approval_closed",
-                **base,
-                "request_id": request_id,
-                "status": status,
-            }
+            return {"type": "approval_closed", **base, "request_id": request_id, "status": status}
         case QuestionOpened(request_id=request_id, questions=questions):
             return {
-                "type": "question",
-                **base,
-                "request_id": request_id,
+                "type": "question", **base, "request_id": request_id,
                 "questions": [
                     {
-                        "question": q.question,
-                        "header": q.header,
+                        "question": q.question, "header": q.header,
                         "options": [{"label": o.label, "description": o.description} for o in q.options],
-                        "allow_free_text": q.allow_free_text,
-                        "multi_select": q.multi_select,
+                        "allow_free_text": q.allow_free_text, "multi_select": q.multi_select,
                     }
                     for q in questions
                 ],
             }
         case QuestionClosed(request_id=request_id, status=status):
-            return {
-                "type": "question_closed",
-                **base,
-                "request_id": request_id,
-                "status": status,
-            }
+            return {"type": "question_closed", **base, "request_id": request_id, "status": status}
         case RunEvent(kind=kind, payload=payload):
-            return {
-                "type": "run_event",
-                **base,
-                "kind": kind,
-                "payload": dict(payload),
-                "summary": event.summary(),
-            }
+            return {"type": "run_event", **base, "kind": kind, "payload": dict(payload), "summary": event.summary()}
         case ManifestChanged(manifest=manifest):
-            return {
-                "type": "manifest",
-                **base,
-                "role": role,
-                "commands": sorted(manifest.commands),
-            }
+            return {"type": "manifest", **base, "role": role, "commands": sorted(manifest.commands)}
         case Closed(reason=reason):
             return {"type": "closed", **base, "reason": reason}
 
@@ -247,7 +186,7 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
 @dataclass
 class _WatchedEntry:
     key: tuple[str | None, str]
-    line: AttachLine
+    line: Line
     manifest: Manifest
     task: asyncio.Task[None] | None = None
     open_approvals: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -258,14 +197,12 @@ class _WatchedEntry:
         if self._close_started:
             return
         self._close_started = True
-        try:
+        with suppress(RuntimeError):
             await self.line.close()
-        except RuntimeError:
-            pass
 
 
 class WatchHub:
-    """Single registry of watched AttachLines keyed by (host, session) with persistence, SSE, and Push."""
+    """Single registry of watched Lines keyed by (host, session) with persistence, SSE, and Push."""
 
     def __init__(
         self,
@@ -298,26 +235,38 @@ class WatchHub:
             return {}
         if not isinstance(raw, list):
             return {}
-        loaded: dict[tuple[str | None, str], float] = {}
-        for item in raw:
-            if not isinstance(item, dict):
-                continue
-            session = item.get("session")
-            if not isinstance(session, str) or not session.strip():
-                continue
-            host = _normalize_host(item.get("host"))
-            ts = item.get("watched_at")
-            loaded[(host, session)] = float(ts) if isinstance(ts, (int, float)) else 0.0
-        return loaded
+        return {
+            (_normalize_host(item.get("host")), item["session"]): (
+                float(item["watched_at"]) if isinstance(item.get("watched_at"), (int, float)) else 0.0
+            )
+            for item in raw
+            if isinstance(item, dict) and isinstance(item.get("session"), str) and item["session"].strip()
+        }
 
     def _save_watched(self) -> None:
-        # ACP sessions die with the daemon, so only PanCode sessions are worth re-watching after a restart.
+        # ACP sessions die with the daemon, so only PanCode sessions are persisted for re-watching.
         records = [
             {"session": session, "host": host, "watched_at": watched_at}
             for (host, session), watched_at in self._watched.items()
             if not (host is None and acp.has_session(session))
         ]
-        _write_private_json(self._watched_path, records)
+        write_private_file(self._watched_path, json.dumps(records, indent=2).encode("utf-8"))
+
+    def _register_entry(
+        self, key: tuple[str | None, str], line: Line, manifest: Manifest, watched_at: float
+    ) -> _WatchedEntry:
+        host, session = key
+        entry = _WatchedEntry(key=key, line=line, manifest=manifest)
+        self._entries[key] = entry
+        self._close_reasons.pop(key, None)
+        entry.task = asyncio.create_task(self._pump(entry))
+        self._broadcast(
+            {
+                "type": "watched", "session": session, "host": host,
+                "role": entry.line.role, "commands": sorted(entry.manifest.commands), "watched_at": watched_at,
+            }
+        )
+        return entry
 
     def watched_info(self) -> dict[tuple[str | None, str], dict[str, Any]]:
         result: dict[tuple[str | None, str], dict[str, Any]] = {}
@@ -338,22 +287,39 @@ class WatchHub:
             self._rewatch_task = asyncio.create_task(self._rewatch_loop(), name="panvoice-rewatcher")
 
     async def _rewatch_loop(self) -> None:
-        try:
-            while not self._closing:
-                await self.rewatch_once()
-                await asyncio.sleep(self._rewatch_interval)
-        except asyncio.CancelledError:
-            raise
+        while not self._closing:
+            await self.rewatch_once()
+            await asyncio.sleep(self._rewatch_interval)
 
     async def rewatch_once(self) -> None:
-        candidates = [
-            key
-            for key in list(self._watched)
-            if key not in self._entries and key not in self._rewatching
-        ]
+        candidates = [k for k in list(self._watched) if k not in self._entries and k not in self._rewatching]
         if not candidates:
             return
-        await asyncio.gather(*(self._try_rewatch(key) for key in candidates), return_exceptions=True)
+        ready: list[tuple[str | None, str]] = []
+        by_host: dict[str | None, list[tuple[str | None, str]]] = {}
+        for key in candidates:
+            host, session = key
+            if host is None and acp.has_session(session):
+                ready.append(key)
+            else:
+                by_host.setdefault(host, []).append(key)
+
+        if by_host:
+            pancode = self._pancode_factory()
+            hosts = list(by_host)
+            results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
+            for host, result in zip(hosts, results):
+                if isinstance(result, Exception):
+                    continue
+                callable_ids = {
+                    str(s["id"])
+                    for s in result
+                    if s.get("attachAvailable") is True or (host is not None and s.get("attachAvailable") is None)
+                }
+                ready.extend(key for key in by_host[host] if key[1] in callable_ids)
+
+        if ready:
+            await asyncio.gather(*(self._try_rewatch(key) for key in ready), return_exceptions=True)
 
     async def _try_rewatch(self, key: tuple[str | None, str]) -> None:
         if self._closing or key in self._entries or key in self._rewatching:
@@ -380,27 +346,13 @@ class WatchHub:
             if self._closing or key in self._entries or key not in self._watched:
                 await line.close()
                 return
-            entry = _WatchedEntry(key=key, line=line, manifest=manifest)
-            self._entries[key] = entry
-            self._close_reasons.pop(key, None)
-            entry.task = asyncio.create_task(self._pump(entry))
-            self._broadcast(
-                {
-                    "type": "watched",
-                    "session": session,
-                    "host": host,
-                    "role": entry.line.role,
-                    "commands": sorted(entry.manifest.commands),
-                    "watched_at": self._watched[key],
-                }
-            )
+            self._register_entry(key, line, manifest, self._watched[key])
 
     async def watch(self, session: str, host: str | None = None) -> _WatchedEntry:
         norm_host = _normalize_host(host)
         key = (norm_host, session)
         async with self._watch_lock:
-            existing = self._entries.get(key)
-            if existing is not None:
+            if (existing := self._entries.get(key)) is not None:
                 self._watched[key] = time.time()
                 self._save_watched()
                 return existing
@@ -412,23 +364,10 @@ class WatchHub:
                 await line.close()
                 raise
 
-            entry = _WatchedEntry(key=key, line=line, manifest=manifest)
-            self._entries[key] = entry
-            self._watched[key] = time.time()
-            self._close_reasons.pop(key, None)
+            now = time.time()
+            self._watched[key] = now
             self._save_watched()
-            entry.task = asyncio.create_task(self._pump(entry))
-            self._broadcast(
-                {
-                    "type": "watched",
-                    "session": session,
-                    "host": norm_host,
-                    "role": entry.line.role,
-                    "commands": sorted(entry.manifest.commands),
-                    "watched_at": self._watched[key],
-                }
-            )
-            return entry
+            return self._register_entry(key, line, manifest, now)
 
     async def _pump(self, entry: _WatchedEntry) -> None:
         host, session = entry.key
@@ -443,14 +382,9 @@ class WatchHub:
                     self._approvals[a.request_id] = entry.key
                     self._push.send_background(
                         {
-                            "kind": "approval",
-                            "session": session,
-                            "host": host,
-                            "request_id": a.request_id,
-                            "tool": a.tool,
-                            "action_class": a.action_class,
-                            "reason": a.reason,
-                            "voice_approvable": voice_approvable(a),
+                            "kind": "approval", "session": session, "host": host,
+                            "request_id": a.request_id, "tool": a.tool, "action_class": a.action_class,
+                            "reason": a.reason, "voice_approvable": voice_approvable(a),
                         }
                     )
                 elif isinstance(event, ApprovalClosed):
@@ -463,12 +397,8 @@ class WatchHub:
                     first_q = event.questions[0].question if event.questions else "Question waiting."
                     self._push.send_background(
                         {
-                            "kind": "question",
-                            "session": session,
-                            "host": host,
-                            "request_id": event.request_id,
-                            "question": first_q,
-                            "count": len(event.questions),
+                            "kind": "question", "session": session, "host": host,
+                            "request_id": event.request_id, "question": first_q, "count": len(event.questions),
                         }
                     )
                 elif isinstance(event, QuestionClosed):
@@ -478,12 +408,8 @@ class WatchHub:
                 elif isinstance(event, RunEvent) and event.kind in ("run.completed", "run.failed"):
                     self._push.send_background(
                         {
-                            "kind": event.kind,
-                            "session": session,
-                            "host": host,
-                            "quiet": True,
-                            "summary": event.summary(),
-                            "run_id": str(event.payload.get("runId") or ""),
+                            "kind": event.kind, "session": session, "host": host, "quiet": True,
+                            "summary": event.summary(), "run_id": str(event.payload.get("runId") or ""),
                             "agent_id": str(event.payload.get("agentId") or ""),
                         }
                     )
@@ -498,30 +424,22 @@ class WatchHub:
         finally:
             if self._entries.get(entry.key) is entry:
                 self._entries.pop(entry.key, None)
-            for rid in list(entry.open_approvals):
-                if self._approvals.get(rid) == entry.key:
-                    self._approvals.pop(rid, None)
-            entry.open_approvals.clear()
-            for rid in list(entry.open_questions):
-                if self._questions.get(rid) == entry.key:
-                    self._questions.pop(rid, None)
-            entry.open_questions.clear()
+            for pending, index in ((entry.open_approvals, self._approvals), (entry.open_questions, self._questions)):
+                for rid in list(pending):
+                    if index.get(rid) == entry.key:
+                        index.pop(rid, None)
+                pending.clear()
             if isinstance(entry.line, acp.AcpLine) and self._watched.pop(entry.key, None) is not None:
-                # A PanVoice-owned session that ended is gone for good; there is nothing to re-watch.
                 self._close_reasons.pop(entry.key, None)
             await entry.close_once()
 
     def _broadcast(self, payload: dict[str, Any] | None) -> None:
         for queue in list(self._subscribers):
             if queue.full():
-                try:
+                with suppress(asyncio.QueueEmpty):
                     queue.get_nowait()
-                except asyncio.QueueEmpty:
-                    pass
-            try:
+            with suppress(asyncio.QueueFull):
                 queue.put_nowait(payload)
-            except asyncio.QueueFull:
-                pass
 
     def subscribe(self) -> asyncio.Queue[dict[str, Any] | None]:
         queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=256)
@@ -532,45 +450,32 @@ class WatchHub:
         self._subscribers.discard(queue)
 
     def open_approval_events(self) -> list[dict[str, Any]]:
-        events: list[dict[str, Any]] = []
-        for entry in self._entries.values():
-            events.extend(entry.open_approvals.values())
-        return events
+        return [ev for entry in self._entries.values() for ev in entry.open_approvals.values()]
 
     def open_question_events(self) -> list[dict[str, Any]]:
-        events: list[dict[str, Any]] = []
-        for entry in self._entries.values():
-            events.extend(entry.open_questions.values())
-        return events
+        return [ev for entry in self._entries.values() for ev in entry.open_questions.values()]
 
     def _find_entry(self, session: str, host: str | None = None) -> _WatchedEntry | None:
         if host is not None:
             return self._entries.get((_normalize_host(host), session))
-        local = self._entries.get((None, session))
-        if local is not None:
+        if (local := self._entries.get((None, session))) is not None:
             return local
-        for (_entry_host, entry_session), entry in self._entries.items():
-            if entry_session == session:
-                return entry
-        return None
+        return next((e for (_, sid), e in self._entries.items() if sid == session), None)
 
     async def say(self, session: str, text: str, host: str | None = None) -> str:
-        entry = self._find_entry(session, host)
-        if entry is None:
+        if (entry := self._find_entry(session, host)) is None:
             raise KeyError(f"session {session!r} is not watched")
         return await entry.line.say(text)
 
     async def decide(self, request_id: str, allow: bool) -> str:
         key = self._approvals.get(request_id)
-        entry = self._entries.get(key) if key is not None else None
-        if entry is None:
+        if (entry := self._entries.get(key) if key is not None else None) is None:
             raise KeyError(f"approval {request_id!r} not found")
         return await entry.line.decide(request_id, allow)
 
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
         key = self._questions.get(request_id)
-        entry = self._entries.get(key) if key is not None else None
-        if entry is None:
+        if (entry := self._entries.get(key) if key is not None else None) is None:
             raise KeyError(f"question {request_id!r} not found")
         return await entry.line.reply(request_id, answers)
 
@@ -578,10 +483,8 @@ class WatchHub:
         self._closing = True
         if self._rewatch_task is not None and not self._rewatch_task.done():
             self._rewatch_task.cancel()
-            try:
+            with suppress(asyncio.CancelledError):
                 await self._rewatch_task
-            except asyncio.CancelledError:
-                pass
         self._rewatch_task = None
         self._broadcast(None)
         entries = list(self._entries.values())
@@ -604,17 +507,13 @@ class OfferRequest(BaseModel):
     restart_pc: bool | None = None
     session: str | None = None
     host: str | None = None
-    request_data: Any | None = Field(
-        default=None, validation_alias=AliasChoices("request_data", "requestData")
-    )
+    request_data: Any | None = Field(default=None, validation_alias=AliasChoices("request_data", "requestData"))
 
 
 class IceCandidateIn(BaseModel):
     candidate: str
     sdp_mid: str | None = Field(default=None, validation_alias=AliasChoices("sdp_mid", "sdpMid"))
-    sdp_mline_index: int | None = Field(
-        default=None, validation_alias=AliasChoices("sdp_mline_index", "sdpMLineIndex")
-    )
+    sdp_mline_index: int | None = Field(default=None, validation_alias=AliasChoices("sdp_mline_index", "sdpMLineIndex"))
 
 
 class OfferPatchRequest(BaseModel):
@@ -648,6 +547,15 @@ def _load_run_call():
     from panvoice.voice import run_call
 
     return run_call
+
+
+async def _detail_action(coro: Awaitable[str]) -> dict[str, str]:
+    try:
+        return {"detail": await coro}
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LineError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def create_app() -> FastAPI:
@@ -687,12 +595,10 @@ def create_app() -> FastAPI:
 
     @app.post("/api/offer")
     async def offer(body: OfferRequest) -> dict[str, str]:
-        session = body.session
-        host = body.host
+        session, host = body.session, body.host
         if session is None and isinstance(body.request_data, dict):
             session = body.request_data.get("session")
-            if host is None:
-                host = body.request_data.get("host")
+            host = host if host is not None else body.request_data.get("host")
         if not isinstance(session, str) or not session.strip():
             raise HTTPException(status_code=422, detail="session is required for a call")
         target_session = session.strip()
@@ -722,11 +628,8 @@ def create_app() -> FastAPI:
             task.add_done_callback(call_tasks.discard)
 
         req = SmallWebRTCRequest(
-            sdp=body.sdp,
-            type=body.type,
-            pc_id=body.pc_id,
-            restart_pc=body.restart_pc,
-            request_data=body.request_data,
+            sdp=body.sdp, type=body.type, pc_id=body.pc_id,
+            restart_pc=body.restart_pc, request_data=body.request_data,
         )
         try:
             answer = await webrtc_handler.handle_web_request(req, on_connection)
@@ -741,11 +644,7 @@ def create_app() -> FastAPI:
         patch = SmallWebRTCPatchRequest(
             pc_id=body.pc_id,
             candidates=[
-                IceCandidate(
-                    candidate=c.candidate,
-                    sdp_mid=c.sdp_mid or "",
-                    sdp_mline_index=c.sdp_mline_index or 0,
-                )
+                IceCandidate(candidate=c.candidate, sdp_mid=c.sdp_mid or "", sdp_mline_index=c.sdp_mline_index or 0)
                 for c in body.candidates
             ],
         )
@@ -759,10 +658,7 @@ def create_app() -> FastAPI:
     async def sessions() -> dict[str, list[dict[str, Any]]]:
         hosts: list[str | None] = [None, *_parse_csv_env("PANVOICE_HOSTS")]
         pancode = _pancode_bin()
-        results = await asyncio.gather(
-            *(list_sessions(h, pancode=pancode) for h in hosts),
-            return_exceptions=True,
-        )
+        results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
         watched_map = hub.watched_info()
         seen_keys: set[tuple[str | None, str]] = set()
         live: list[dict[str, Any]] = []
@@ -771,56 +667,43 @@ def create_app() -> FastAPI:
                 logger.warning("list_sessions failed for %s: %s", ssh_host or "local", result)
                 continue
             for item in result:
-                entry = dict(item)
-                entry["ssh_host"] = ssh_host
-                key = (_normalize_host(ssh_host), str(entry["id"]))
+                key = (_normalize_host(ssh_host), str(item["id"]))
                 seen_keys.add(key)
                 info = watched_map.get(key)
-                entry["watched"] = info is not None
-                attach_ok = entry.get("attachAvailable")
-                if info is not None:
-                    entry["callable"] = info["callable"]
-                else:
-                    entry["callable"] = bool(attach_ok) if isinstance(attach_ok, bool) else False
-                entry["watched_at"] = info["watched_at"] if info is not None else None
-                entry["close_reason"] = info["close_reason"] if info is not None else None
-                live.append(entry)
+                attach_ok = item.get("attachAvailable")
+                live.append(
+                    {
+                        **item,
+                        "ssh_host": ssh_host,
+                        "watched": info is not None,
+                        "callable": info["callable"] if info is not None else (bool(attach_ok) if isinstance(attach_ok, bool) else False),
+                        "watched_at": info["watched_at"] if info is not None else None,
+                        "close_reason": info["close_reason"] if info is not None else None,
+                    }
+                )
         for item in acp.list_active_sessions():
             key = (None, item["session_id"])
             seen_keys.add(key)
             info = watched_map.get(key)
             live.append(
                 {
-                    "id": item["session_id"],
-                    "ssh_host": None,
-                    "host": _LOCAL_HOSTNAME,
-                    "state": "live",
-                    "surface": item["agent"],
-                    "model": item["agent"],
-                    "cwd": item["cwd"],
-                    "phase": item["phase"],
-                    "watched": info is not None,
-                    "callable": True,
-                    "watched_at": info["watched_at"] if info is not None else None,
+                    "id": item["session_id"], "ssh_host": None, "host": _LOCAL_HOSTNAME,
+                    "state": "live", "surface": item["agent"], "model": item["agent"],
+                    "cwd": item["cwd"], "phase": item["phase"], "watched": info is not None,
+                    "callable": True, "watched_at": info["watched_at"] if info is not None else None,
                     "close_reason": None,
                 }
             )
         for key, info in watched_map.items():
-            if key in seen_keys:
-                continue
-            w_host, w_session = key
-            live.append(
-                {
-                    "id": w_session,
-                    "ssh_host": w_host,
-                    "host": w_host or _LOCAL_HOSTNAME,
-                    "state": "closed",
-                    "watched": True,
-                    "callable": info["callable"],
-                    "watched_at": info["watched_at"],
-                    "close_reason": info["close_reason"],
-                }
-            )
+            if key not in seen_keys:
+                w_host, w_session = key
+                live.append(
+                    {
+                        "id": w_session, "ssh_host": w_host, "host": w_host or _LOCAL_HOSTNAME,
+                        "state": "closed", "watched": True, "callable": info["callable"],
+                        "watched_at": info["watched_at"], "close_reason": info["close_reason"],
+                    }
+                )
         return {"sessions": live}
 
     @app.post("/api/watch")
@@ -832,10 +715,8 @@ def create_app() -> FastAPI:
         except OSError as exc:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {
-            "session": entry.key[1],
-            "host": entry.key[0],
-            "role": entry.line.role,
-            "commands": sorted(entry.manifest.commands),
+            "session": entry.key[1], "host": entry.key[0],
+            "role": entry.line.role, "commands": sorted(entry.manifest.commands),
         }
 
     @app.get("/api/events")
@@ -869,34 +750,16 @@ def create_app() -> FastAPI:
 
     @app.post("/api/sessions/{session_id}/say")
     async def say(session_id: str, body: SayRequest, host: str | None = None) -> dict[str, str]:
-        try:
-            detail = await hub.say(session_id, body.text, host=host)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except LineError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"detail": detail}
+        return await _detail_action(hub.say(session_id, body.text, host=host))
 
     @app.post("/api/approvals/{request_id}")
     async def approve(request_id: str, body: ApprovalDecisionRequest) -> dict[str, str]:
-        try:
-            detail = await hub.decide(request_id, body.allow)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except LineError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"detail": detail}
+        return await _detail_action(hub.decide(request_id, body.allow))
 
     @app.post("/api/questions/{request_id}")
     async def reply_question(request_id: str, body: QuestionReplyRequest) -> dict[str, str]:
         answers = tuple(Answer(options=tuple(a.options), text=a.text) for a in body.answers)
-        try:
-            detail = await hub.reply(request_id, answers)
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except LineError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-        return {"detail": detail}
+        return await _detail_action(hub.reply(request_id, answers))
 
     @app.get("/api/push/key")
     async def push_key() -> dict[str, str]:

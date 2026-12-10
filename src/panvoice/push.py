@@ -21,7 +21,7 @@ DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "panvoice"
 DEFAULT_SUBJECT = "mailto:panvoice@localhost"
 
 
-def _write_private_file(path: Path, data: bytes) -> None:
+def write_private_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
@@ -54,7 +54,7 @@ class PushService:
         else:
             self._vapid = Vapid()
             self._vapid.generate_keys()
-            _write_private_file(key_path, self._vapid.private_pem())
+            write_private_file(key_path, self._vapid.private_pem())
 
         self.public_key: str = b64urlencode(
             self._vapid.public_key.public_bytes(
@@ -85,7 +85,7 @@ class PushService:
 
     def _save_subscriptions(self) -> None:
         encoded = json.dumps(list(self._subscriptions.values()), indent=2).encode("utf-8")
-        _write_private_file(self._subs_path, encoded)
+        write_private_file(self._subs_path, encoded)
 
     def subscribe(self, subscription: dict[str, Any]) -> None:
         endpoint = subscription.get("endpoint")
