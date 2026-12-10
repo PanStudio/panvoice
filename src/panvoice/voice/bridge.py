@@ -65,8 +65,8 @@ def build_system_prompt(manifest: Manifest | None) -> str:
             )
         if not caps:
             parts.append("This call is listen-only; you cannot steer the session or answer approvals.")
-        if manifest.instructions.strip():
-            parts.append(manifest.instructions.strip())
+        if manifest.instruction.strip():
+            parts.append(manifest.instruction.strip())
     return " ".join(parts)
 
 
