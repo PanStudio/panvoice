@@ -1,16 +1,21 @@
-"""Panos's voice: Pocket TTS or Phonon in process, Kokoro over Lemonade when neither can start.
+"""The agents' voices: Phonon in process, Kokoro over Lemonade when Phonon cannot start.
 
-PANVOICE_TTS_ENGINE picks the engine (pocket, phonon or kokoro) and PANVOICE_TTS_VOICE its voice.
+Each coding agent speaks with its own Phonon voice. The pick belongs to the daemon: the PWA sets it, voice.json
+in the state directory keeps it, and every call reads it. PANVOICE_TTS_VOICE replaces PanCode's default voice
+and PANVOICE_TTS_ENGINE=kokoro forces the fallback.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
-from contextlib import closing
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import closing, suppress
 from functools import cache
+from typing import Any
 import asyncio
+import io
+import json
 import os
 import re
 import threading
-import warnings
+import wave
 
 import numpy as np
 from loguru import logger
@@ -21,27 +26,38 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.utils.text.transforms.voice_formatter import VoiceFormatter
 
-from panvoice.voice.services import (
-    LEMONADE_TTS_SAMPLE_RATE,
-    VoiceSettings,
-    _LEMONADE_API_KEY,
-    sanitize_spoken_text,
-)
+from panvoice.push import default_state_dir, write_private_file
+from panvoice.voice.bridge import AGENT_NAMES, greeting
+from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, _LEMONADE_API_KEY, lemonade_url
 
-# Measured winners (UTMOS, round-trip WER, first audio): Pocket int8 "jane", Phonon q8 "Hadley", Kokoro "af_heart".
-DEFAULT_VOICES = {"pocket": "jane", "phonon": "Hadley", "kokoro": "af_heart"}
-_KOKORO_MODEL = "kokoro-v1"
-_POCKET_THREADS = 4
+# The shipped Phonon voices as (gender, accent). The stack lane screened each at UTMOS 4.46 or higher and
+# first audio under 50 ms.
+VOICES = {
+    "Russell": ("male", "American"),
+    "Easton": ("male", "American"),
+    "Micah": ("male", "American"),
+    "Miles": ("male", "American"),
+    "Toby": ("male", "British"),
+    "Hadley": ("female", "American"),
+    "Harper": ("female", "American"),
+    "Delia": ("female", "American"),
+    "Juniper": ("female", "American"),
+    "Maeve": ("female", "British"),
+}
+AGENT_VOICES = {"pancode": "Russell", "claude": "Hadley", "codex": "Miles"}
+_KOKORO_MODEL, _KOKORO_VOICE = "kokoro-v1", "af_heart"
 _PHONON_THREADS = 2  # first audio 39 to 42 ms median against 33 to 37 ms on 4, for half the cores
 
 _SILENCE_THRESHOLD = 200
 _PRE_ROLL_BYTES = LEMONADE_TTS_SAMPLE_RATE * 2 * 40 // 1000  # 40 ms keeps soft onsets like "s" and "h"
-_CACHE_MAX_CHARS = 32
-# Phonon's take of a line follows its seed. Seed 10 gave the cached acks their best worst-case take (stack lane, UTMOS).
-_PHRASE_SEED = 10
-_CACHE_MAX_ENTRIES = 32
-_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.", "Panos here. What do you need?")
-_PHRASE_CACHE: dict[tuple[str, str, str], bytes] = {}
+_CACHE_MAX_CHARS = 40
+# Phonon's take of a line follows its seed. Of seeds 0 to 15 this one has the best worst-case UTMOS (3.22) among
+# those whose every fixed phrase, in all ten voices, whisper-v3-turbo heard right.
+_PHRASE_SEED = 5
+_CACHE_MAX_ENTRIES = 128
+_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.", *map(greeting, AGENT_NAMES.values()))
+_PHRASE_CACHE: dict[tuple[str, str], bytes] = {}
+_SAMPLE_LINE = "All four tests pass, and nothing is waiting on you."
 
 _EXTENSIONS = {
     "py": "pie", "ts": "T S", "tsx": "T S X", "js": "J S", "jsx": "J S X", "json": "jason",
@@ -49,6 +65,8 @@ _EXTENSIONS = {
     "txt": "text", "lock": "lock", "rs": "R S", "go": "go", "css": "C S S", "html": "H T M L",
 }
 _EXT_GROUP = "|".join(_EXTENSIONS)
+# Model control tokens and markdown decoration an agent's words can carry; a code fence is dropped whole.
+_MARKUP_RE = re.compile(r"<\|[^|]*\|>|```.*?```|`([^`]*)`|\*\*([^*]+)\*\*|__([^_]+)__", re.DOTALL)
 _CODE_SPEECH = (
     (re.compile(r"\bREADME\b"), "read me"),
     (re.compile(r"\bOK\b"), "okay"),
@@ -72,7 +90,8 @@ _FORMATTER = VoiceFormatter(expand_numbers=True, number_digit_cutoff=2100)
 
 
 async def speakable(text: str, text_type: str = "*") -> str:
-    """Rewrite code, numbers, units and abbreviations the way a person says them."""
+    """Drop markup, then rewrite code, numbers, units and abbreviations the way a person says them."""
+    text = " ".join(_MARKUP_RE.sub(lambda m: next(filter(None, m.groups()), ""), text).split())
     for pattern, repl in _CODE_SPEECH:
         text = pattern.sub(repl, text)
     return await _FORMATTER(text, text_type)
@@ -95,110 +114,121 @@ def trim_leading_silence(data: bytes, pre_roll: bytearray) -> tuple[bytes, bool]
     return out, True
 
 
-# Synthesizes text as float chunks, stopping at the next chunk once the event is set.
-Synth = Callable[[str, threading.Event], Iterator[np.ndarray]]
+def _voice_path():
+    return default_state_dir() / "voice.json"
+
+
+def _picks() -> dict[str, str]:
+    with suppress(OSError, ValueError, TypeError):
+        stored = json.loads(_voice_path().read_text(encoding="utf-8"))
+        if isinstance(stored, dict):
+            return {agent: voice for agent, voice in stored.items() if agent in AGENT_VOICES and voice in VOICES}
+    return {}
+
+
+def agent_voices() -> dict[str, str]:
+    """The voice each agent speaks with: the operator's picks over the defaults."""
+    return {**AGENT_VOICES, "pancode": os.environ.get("PANVOICE_TTS_VOICE") or AGENT_VOICES["pancode"], **_picks()}
+
+
+def set_agent_voice(agent: str, voice: str) -> None:
+    if agent not in AGENT_VOICES or voice not in VOICES:
+        raise ValueError(f"unknown agent {agent!r} or voice {voice!r}")
+    write_private_file(_voice_path(), json.dumps({**_picks(), agent: voice}).encode("utf-8"))
+
+
+def voice_choices() -> dict[str, Any]:
+    """What the PWA's voice selector shows: the shipped voices and each agent's current one."""
+    voices = [{"id": name, "label": name, "gender": gender, "accent": accent} for name, (gender, accent) in VOICES.items()]
+    return {"voices": voices, "agents": agent_voices()}
 
 
 @cache
-def _pocket_model():
-    import torch
-    from pocket_tts import TTSModel
-
-    warnings.filterwarnings("ignore", message="torch.quantize_per_tensor")
-    torch.set_num_threads(_POCKET_THREADS)
-    return TTSModel.load_model(quantize=True)
-
-
-def _pocket_voice(voice: str) -> Synth:
-    model = _pocket_model()
-    state = model.get_state_for_audio_prompt(voice)
-    return lambda text, stop: (chunk.numpy() for chunk in model.generate_audio_stream(state, text, stop=stop))
-
-
-@cache
-def _phonon_model():
+def _phonon():
     import ptts
 
     ptts.set_num_threads(_PHONON_THREADS)
     return ptts.TTS(ptts.DEFAULT_MODEL, lang="en", quant="q8")
 
 
-def _phonon_voice(voice: str) -> Synth:
-    model = _phonon_model()
-
-    def synth(text: str, stop: threading.Event) -> Iterator[np.ndarray]:
-        seed = _PHRASE_SEED if len(text) <= _CACHE_MAX_CHARS else None
-        with model.stream(text, voice=voice, seed=seed) as audio:  # leaving the block stops Phonon's workers
-            for chunk in audio:
-                if stop.is_set():
-                    return
-                yield chunk
-
-    return synth
-
-
-_SYNTHS: dict[str, Callable[[str], Synth]] = {"pocket": _pocket_voice, "phonon": _phonon_voice}
-# An in-process model is not thread-safe; calls, warmups and voice loads take turns on it.
+# Phonon is not thread-safe; calls, voice loads and samples take turns on it.
 _LOCK = threading.Lock()
 
 
-def _pcm(chunk: np.ndarray) -> bytes:
-    return np.clip(chunk * 32767, -32768, 32767).astype(np.int16).tobytes()
+def _stream(voice: str, text: str, stop: threading.Event) -> Iterator[bytes]:
+    """Phonon's speech as int16 PCM chunks, ending at the next chunk once stop is set."""
+    seed = _PHRASE_SEED if len(text) <= _CACHE_MAX_CHARS else None
+    with _phonon().stream(text, voice=voice, seed=seed) as audio:  # leaving the block stops Phonon's workers
+        for chunk in audio:
+            if stop.is_set():
+                return
+            yield np.clip(chunk * 32767, -32768, 32767).astype(np.int16).tobytes()
+
+
+def _say(voice: str, text: str) -> bytes:
+    with _LOCK:
+        return b"".join(_stream(voice, text, threading.Event()))
 
 
 @cache
-def _synth(engine: str, voice: str) -> Synth:
-    """An in-process engine speaking with the voice, warmed with one short phrase."""
-    with _LOCK:
-        synth = _SYNTHS[engine](voice)
-        for _ in synth("Hi.", threading.Event()):
-            pass
-    return synth
+def _load(voice: str) -> None:
+    for phrase in _PREWARM_PHRASES:
+        _PHRASE_CACHE[voice, phrase] = trim_leading_silence(_say(voice, phrase), bytearray())[0]
 
 
-def warm(engine: str, voice: str) -> bool:
-    """Load an in-process voice and cache its fixed phrases; False when it cannot start."""
-    if engine not in _SYNTHS:
-        return True
+def warm(voice: str) -> bool:
+    """Load a Phonon voice and cache its fixed phrases; False when it cannot start."""
     try:
-        synth = _synth(engine, voice)
-        for phrase in _PREWARM_PHRASES:
-            if (engine, voice, phrase) not in _PHRASE_CACHE:
-                with _LOCK:
-                    pcm = b"".join(map(_pcm, synth(phrase, threading.Event())))
-                _PHRASE_CACHE[engine, voice, phrase] = trim_leading_silence(pcm, bytearray())[0]
+        _load(voice)
     except Exception as exc:
-        logger.warning("{} TTS voice {!r} failed to start ({}); speaking with Kokoro", engine, voice, exc)
+        logger.warning("Phonon voice {!r} failed to start ({}); speaking with Kokoro", voice, exc)
         return False
     return True
 
 
-class PanosTTSService(TTSService):
-    """Streams Panos's speech from Pocket TTS or Kokoro, with short fixed phrases cached."""
+@cache
+def sample(voice: str) -> bytes:
+    """A short line in one of the shipped voices as a WAV file, for the selector's play button."""
+    if voice not in VOICES:
+        raise ValueError(f"unknown voice {voice!r}")
+    out = io.BytesIO()
+    with wave.open(out, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(LEMONADE_TTS_SAMPLE_RATE)
+        wav.writeframes(_say(voice, _SAMPLE_LINE))
+    return out.getvalue()
 
-    def __init__(self, *, engine: str, voice: str, lemonade_url: str, **kwargs):
+
+class AgentTTSService(TTSService):
+    """Streams an agent's speech from Phonon or Kokoro, with short fixed phrases cached."""
+
+    def __init__(self, *, voice: str, phonon: bool, **kwargs):
         super().__init__(
             sample_rate=LEMONADE_TTS_SAMPLE_RATE,
             push_start_frame=True,
             push_stop_frames=True,
-            settings=TTSSettings(model=engine, voice=voice, language=None),
-            text_transforms=[("*", sanitize_spoken_text), ("*", speakable)],
+            settings=TTSSettings(model="phonon" if phonon else _KOKORO_MODEL, voice=voice, language=None),
+            text_transforms=[("*", speakable)],
             **kwargs,
         )
-        self._engine = engine
         self._voice = voice
-        self._kokoro = AsyncOpenAI(api_key=_LEMONADE_API_KEY, base_url=lemonade_url)
+        self._phonon = phonon
+        self._kokoro = AsyncOpenAI(api_key=_LEMONADE_API_KEY, base_url=lemonade_url())
 
     def can_generate_metrics(self) -> bool:
         return True
 
+    def _use_kokoro(self) -> None:
+        self._phonon, self._voice = False, _KOKORO_VOICE
+
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
-        if not await asyncio.to_thread(warm, self._engine, self._voice):
-            self._engine, self._voice = "kokoro", DEFAULT_VOICES["kokoro"]
+        if self._phonon and not await asyncio.to_thread(warm, self._voice):
+            self._use_kokoro()
 
-    async def _local_pcm(self, text: str) -> AsyncIterator[bytes]:
-        synth = _synth(self._engine, self._voice)
+    async def _phonon_pcm(self, text: str) -> AsyncIterator[bytes]:
+        voice = self._voice
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
         stop = threading.Event()
@@ -207,14 +237,14 @@ class PanosTTSService(TTSService):
             item: Exception | None = None
             try:
                 # Closing the chunks under the lock ends an interrupted stream before the next line starts.
-                with _LOCK, closing(synth(text, stop)) as chunks:
+                with _LOCK, closing(_stream(voice, text, stop)) as chunks:
                     for chunk in chunks:
-                        loop.call_soon_threadsafe(queue.put_nowait, _pcm(chunk))
+                        loop.call_soon_threadsafe(queue.put_nowait, chunk)
             except Exception as exc:
                 item = exc
             loop.call_soon_threadsafe(queue.put_nowait, item)
 
-        threading.Thread(target=produce, name=f"{self._engine}-tts", daemon=True).start()
+        threading.Thread(target=produce, name="phonon-tts", daemon=True).start()
         try:
             while (item := await queue.get()) is not None:
                 if isinstance(item, Exception):
@@ -241,11 +271,24 @@ class PanosTTSService(TTSService):
                 if cut:
                     yield data[:cut]
 
+    async def _pcm(self, text: str) -> AsyncIterator[bytes]:
+        if self._phonon:
+            try:
+                async for data in self._phonon_pcm(text):
+                    yield data
+                return
+            except Exception as exc:
+                # A line Phonon dropped is said again from its start, so the caller never gets half of it.
+                logger.warning("Phonon failed on a line ({}); this call speaks with Kokoro from here", exc)
+                self._use_kokoro()
+        async for data in self._kokoro_pcm(text):
+            yield data
+
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
-        key = (self._engine, self._voice, text)
+        voice = self._voice
         await self.start_ttfb_metrics()
         await self.start_tts_usage_metrics(text)
-        if (cached := _PHRASE_CACHE.get(key)) is not None:
+        if (cached := _PHRASE_CACHE.get((voice, text))) is not None:
             await self.stop_ttfb_metrics()
             step = max(2, self.chunk_size & ~1)
             for off in range(0, len(cached), step):
@@ -256,9 +299,8 @@ class PanosTTSService(TTSService):
         captured = bytearray()
         pre_roll = bytearray()
         speaking = False
-        pcm = self._local_pcm(text) if self._engine in _SYNTHS else self._kokoro_pcm(text)
         try:
-            async for data in pcm:
+            async for data in self._pcm(text):
                 if not speaking:
                     data, speaking = trim_leading_silence(data, pre_roll)
                     if not data:
@@ -268,26 +310,43 @@ class PanosTTSService(TTSService):
                 await self.stop_ttfb_metrics()
                 yield TTSAudioRawFrame(data, self.sample_rate, 1, context_id=context_id)
         except Exception as exc:
-            logger.error("{} {} TTS error: {}", self, self._engine, exc)
+            logger.error("{} TTS error: {}", self, exc)
             yield ErrorFrame(error=f"TTS error: {exc}")
             return
-        if captured:
-            _PHRASE_CACHE[key] = bytes(captured)
+        if captured and voice == self._voice:  # a line that fell back to Kokoro midway is not one take
+            _PHRASE_CACHE[voice, text] = bytes(captured)
 
 
-def _choice() -> tuple[str, str]:
-    engine = os.environ.get("PANVOICE_TTS_ENGINE") or "pocket"
-    if engine not in DEFAULT_VOICES:
-        logger.warning("Unknown PANVOICE_TTS_ENGINE {!r}; using pocket", engine)
-        engine = "pocket"
-    return engine, os.environ.get("PANVOICE_TTS_VOICE") or DEFAULT_VOICES[engine]
+def _phonon_enabled() -> bool:
+    engine = os.environ.get("PANVOICE_TTS_ENGINE") or "phonon"
+    if engine not in ("phonon", "kokoro"):
+        logger.warning("Unknown PANVOICE_TTS_ENGINE {!r}; using phonon", engine)
+    return engine != "kokoro"
 
 
 def preload() -> None:
-    """Load the call voice and its fixed phrases now, so no call waits seconds for them."""
-    warm(*_choice())
+    """Load the agents' voices and fixed phrases before serving, then the other voices behind it.
+
+    No call waits seconds for its voice, and a voice picked in the PWA is already loaded.
+    """
+    if not _phonon_enabled():
+        return
+    mine = set(agent_voices().values())
+    for voice in mine:
+        warm(voice)
+
+    def rest() -> None:  # not a daemon thread: Phonon aborts the process when the interpreter exits under it
+        for voice in VOICES:
+            if voice not in mine and threading.main_thread().is_alive():
+                warm(voice)
+
+    threading.Thread(target=rest, name="voice-preload").start()
 
 
-def create_tts(settings: VoiceSettings) -> PanosTTSService:
-    engine, voice = _choice()
-    return PanosTTSService(engine=engine, voice=voice, lemonade_url=settings.lemonade_url)
+def create_tts(agent: str) -> AgentTTSService:
+    """The voice of one call: the agent's own, or PanCode's for an agent without one."""
+    voices = agent_voices()
+    phonon = _phonon_enabled()
+    voice = voices.get(agent, voices["pancode"]) if phonon else _KOKORO_VOICE
+    logger.info("Call voice for {}: {}", agent, voice)
+    return AgentTTSService(voice=voice, phonon=phonon)

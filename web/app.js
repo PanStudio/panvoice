@@ -1,6 +1,7 @@
 import {
   connectEvents,
   decideApproval,
+  endSession,
   listSessions,
   replyQuestion,
   sayToSession,
@@ -10,6 +11,7 @@ import {
 import { CallController } from "./call.js";
 import { enablePush, getPushStatus, registerServiceWorker } from "./push.js";
 import { renderStartSession } from "./start.js";
+import { renderVoices } from "./voices.js";
 
 const MAX_FEED_ITEMS = 60;
 const SESSION_POLL_MS = 15000;
@@ -19,7 +21,8 @@ const ICON_WAVE = `<svg viewBox="0 0 24 24" width="34" height="34" fill="none"><
 const ICON_MIC = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const ICON_MIC_OFF = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.4-1.8M5 11a7 7 0 0 0 11.5 5.4M19 11a7 7 0 0 1-.5 2.6M12 18v3m-3 0h6M3 3l18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-const PANOS_STATES = { listening: "Listening", thinking: "Panos is thinking", speaking: "Panos is speaking" };
+// A session PanVoice started reports its agent as its surface; every other session is PanCode's, and Panos speaks for it.
+const AGENT_NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 const PUSH_LABELS = { enabled: "Alerts on", denied: "Blocked", "ios-install": "Add to Home" };
 const SSE_LABELS = { open: "Live", connecting: "Connecting…" };
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -50,9 +53,11 @@ const dom = {
   viewCall: $("view-call"),
   viewInbox: $("view-inbox"),
   viewThread: $("view-thread"),
+  viewVoices: $("view-voices"),
   tabbar: $("tabbar"),
   tabCall: $("tab-call"),
   tabInbox: $("tab-inbox"),
+  tabVoices: $("tab-voices"),
   tabCallLive: $("tab-call-live"),
   tabInboxBadge: $("tab-inbox-badge"),
   callApprovalBanner: $("call-approval-banner"),
@@ -118,6 +123,8 @@ const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (ch) => HTML
 const formatClock = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const basename = (path) => (path ? String(path).replace(/\/+$/, "").split("/").pop() || path : "");
 const findSession = (id) => state.sessions.find((s) => s.id === id) || null;
+const acpAgent = (id) => AGENT_NAMES[findSession(id)?.surface] || "";
+const agentName = (id) => acpAgent(id) || "Panos";
 const resolveHost = (id) => state.route.host || sessionHost(findSession(id));
 
 function showToast(message, kind = "info") {
@@ -138,13 +145,14 @@ function formatDuration(startedAt) {
 function sessionLabel(sessionId) {
   if (!sessionId) return "Panos";
   const s = findSession(sessionId);
-  return s?.name || (s?.cwd ? basename(s.cwd) : `Session ${sessionId.slice(0, 8)}`);
+  const agent = acpAgent(sessionId);
+  return `${s?.name || basename(s?.cwd) || `Session ${sessionId.slice(0, 8)}`}${agent ? ` · ${agent}` : ""}`;
 }
 
 function parseRoute() {
   const [pathPart, queryPart = ""] = (window.location.hash || "#call").replace(/^#/, "").split("?");
   const params = new URLSearchParams(queryPart);
-  const view = pathPart === "inbox" || pathPart === "thread" || pathPart === "call" ? pathPart : "call";
+  const view = ["inbox", "thread", "voices"].includes(pathPart) ? pathPart : "call";
   return { view, session: params.get("session") || null, host: params.get("host") || null };
 }
 
@@ -167,6 +175,8 @@ function renderActiveView({ session = null, includeCall = false } = {}) {
   if (state.route.view === "inbox") renderInbox();
   if (state.route.view === "thread" && (!session || session === state.route.session)) renderThread();
 }
+
+const loadVoices = renderVoices(dom.viewVoices, showToast);
 
 const callController = new CallController({
   audioEl: dom.remoteAudio,
@@ -297,10 +307,10 @@ function renderCall() {
     dom.heroCallBtn.disabled = !targetCallable;
     dom.heroCallBtn.setAttribute("aria-label", targetCallable ? `Call ${label}` : "No callable session");
     dom.callSubtitle.textContent = targetCallable
-      ? "Tap Call to talk to Panos. On the call, say “help” anytime."
+      ? `Tap Call to talk to ${agentName(targetSession)}. On the call, say “help” anytime.`
       : anyWatched
         ? "Watched session is uncallable. Type /attach pair in that terminal to reconnect."
-        : "No callable session. Type /attach pair in a PanCode terminal and watch it in Inbox.";
+        : "No callable session. Type /attach pair in a PanCode terminal, or start an agent session in Inbox.";
     dom.callControls.hidden = true;
   } else {
     dom.heroCallIcon.innerHTML = ICON_WAVE;
@@ -316,7 +326,8 @@ function renderCall() {
       dom.heroCallTimer.textContent = formatDuration(c.startedAt);
       dom.heroCallTimer.hidden = false;
       dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
-      dom.callSubtitle.textContent = c.muted ? "Microphone muted" : PANOS_STATES[panos?.state] || "Connected";
+      const busy = { thinking: "is thinking", speaking: "is speaking" }[panos?.state];
+      dom.callSubtitle.textContent = c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
     }
   }
 
@@ -458,7 +469,7 @@ function renderInbox() {
       : state.sessions
           .map((s) => {
             const m = state.meta.get(s.id);
-            const title = s.name || basename(s.cwd) || s.id;
+            const title = sessionLabel(s.id);
             const phase = m?.phase || s.activity?.state || "";
             const isWatched = Boolean(m?.watched || s.watched);
             const callable = Boolean(m?.callable || s.callable);
@@ -482,11 +493,12 @@ function renderInbox() {
                 <div class="session-meta">
                   <span>${escapeHtml(s.id)}</span>
                   ${s.host ? `<span>· ${escapeHtml(s.host)}</span>` : ""}
-                  ${s.model ? `<span>· ${escapeHtml(s.model)}</span>` : ""}
+                  ${s.model && !acpAgent(s.id) ? `<span>· ${escapeHtml(s.model)}</span>` : ""}
                 </div>
                 ${closedWatched ? `<div class="inline-error">Line closed. Type /attach pair in that terminal to reconnect.</div>` : ""}
                 ${m?.watchError ? `<div class="inline-error">${escapeHtml(m.watchError)}</div>` : ""}
                 <div class="session-actions">
+                  ${acpAgent(s.id) ? `<button type="button" class="action-btn action-btn-end" data-end-session="${escapeHtml(s.id)}">End</button>` : ""}
                   <button type="button" class="action-btn ${callable ? "action-btn-watching" : ""}" data-watch-session="${escapeHtml(s.id)}"${hostAttr} ${m?.watchBusy ? "disabled" : ""}>${m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch"}</button>
                   <button type="button" class="action-btn" data-reply-session="${escapeHtml(s.id)}"${hostAttr}>Reply</button>
                   <button type="button" class="action-btn action-btn-call" data-call-session="${escapeHtml(s.id)}"${hostAttr} ${closedWatched ? "disabled" : ""}>Call</button>
@@ -498,7 +510,7 @@ function renderInbox() {
 
   dom.eventFeed.innerHTML =
     state.feed.length === 0
-      ? `<div class="empty-card">Watch a session to stream Panos updates and approvals here.</div>`
+      ? `<div class="empty-card">Watch a session to stream its updates and approvals here.</div>`
       : state.feed
           .map(
             (ev) => `
@@ -518,8 +530,10 @@ function renderThread() {
   const sid = state.route.session;
   if (!sid) return;
   const m = state.meta.get(sid);
+  const name = agentName(sid);
 
   dom.threadTitle.textContent = sessionLabel(sid);
+  dom.threadInput.placeholder = `Message ${name}…`;
   dom.threadId.textContent = sid;
 
   const phase = m?.phase || findSession(sid)?.activity?.state || "";
@@ -544,13 +558,13 @@ function renderThread() {
 
   const messages = getThread(sid);
   if (messages.length === 0) {
-    dom.threadMessages.innerHTML = `<div class="empty-card">No messages yet. Say something to Panos or tap Watch to stream this session.</div>`;
+    dom.threadMessages.innerHTML = `<div class="empty-card">No messages yet. Say something to ${name} or tap Watch to stream this session.</div>`;
   } else {
     dom.threadMessages.innerHTML = messages
       .map((msg) => {
         if (msg.role === "system") return `<div class="msg-system">${escapeHtml(msg.text)}</div>`;
         const cls = msg.role === "user" ? "msg msg-user" : msg.kind === "note" ? "msg msg-note" : "msg msg-panos";
-        const sender = msg.role === "user" ? "You" : msg.kind === "note" ? "Panos · note" : "Panos";
+        const sender = msg.role === "user" ? "You" : msg.kind === "note" ? `${name} · note` : name;
         return `<div class="${cls}"><span class="msg-body">${escapeHtml(msg.text)}</span><span class="msg-meta">${sender} · ${formatClock(msg.ts)}</span></div>`;
       })
       .join("");
@@ -566,9 +580,11 @@ function applyRoute() {
   dom.viewCall.hidden = route.view !== "call";
   dom.viewInbox.hidden = route.view !== "inbox";
   dom.viewThread.hidden = route.view !== "thread";
+  dom.viewVoices.hidden = route.view !== "voices";
   dom.tabbar.hidden = route.view === "thread";
-  dom.tabCall.setAttribute("aria-current", route.view === "call" ? "page" : "false");
-  dom.tabInbox.setAttribute("aria-current", route.view === "inbox" ? "page" : "false");
+  for (const tab of [dom.tabCall, dom.tabInbox, dom.tabVoices]) {
+    tab.setAttribute("aria-current", tab.dataset.tab === route.view ? "page" : "false");
+  }
 
   if (route.view === "call" && !callController.isActive()) {
     callController.setTarget(
@@ -585,6 +601,8 @@ function applyRoute() {
     dom.threadError.hidden = true;
     renderThread();
     if (!isCallable(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
+  } else if (route.view === "voices") {
+    loadVoices();
   } else {
     renderCall();
   }
@@ -636,7 +654,9 @@ function handleEvent(ev) {
     m.phase = "";
     getThread(ev.session).push({
       role: "system",
-      text: `Line closed: ${ev.reason}. Type /attach pair in that terminal to reconnect.`,
+      text: acpAgent(ev.session)
+        ? `Session ended: ${ev.reason}. Start it again from its project's history.`
+        : `Line closed: ${ev.reason}. Type /attach pair in that terminal to reconnect.`,
       ts: ev.ts,
     });
   }
@@ -802,6 +822,13 @@ document.addEventListener("click", (event) => {
     const host = d.host || null;
     if (isCallable(d.callSession)) navigate("call", d.callSession, host);
     else handleWatch(d.callSession, host).then((ok) => ok && navigate("call", d.callSession, host));
+  } else if (d.endSession) {
+    // Only a session PanVoice started can be ended from here; its history stays resumable.
+    if (!window.confirm(`End ${sessionLabel(d.endSession)}? You can resume it later from its project's history.`)) return;
+    endSession(d.endSession)
+      .then(() => showToast("Session ended.", "ok"))
+      .catch((err) => showToast(err?.message || "Could not end the session.", "error"))
+      .finally(refreshSessions);
   } else if (d.feedSession) {
     navigate("thread", d.feedSession, sessionHost(findSession(d.feedSession)));
   }
@@ -868,7 +895,7 @@ async function boot() {
   refreshSessions();
   renderStartSession($("start-session"), async (target) => {
     await refreshSessions();
-    if (await handleWatch(target.session_id)) navigate("thread", target.session_id);
+    if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
   });
   connectEvents({
     onEvent: handleEvent,

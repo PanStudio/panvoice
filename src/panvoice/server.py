@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
@@ -596,6 +596,11 @@ class QuestionReplyRequest(BaseModel):
     answers: list[QuestionAnswerIn]
 
 
+class VoiceRequest(BaseModel):
+    agent: str
+    voice: str
+
+
 async def _detail_action(coro: Awaitable[str]) -> dict[str, str]:
     try:
         return {"detail": await coro}
@@ -812,6 +817,35 @@ def create_app() -> FastAPI:
     async def reply_question(request_id: str, body: QuestionReplyRequest) -> dict[str, str]:
         answers = tuple(Answer(options=tuple(a.options), text=a.text) for a in body.answers)
         return await _detail_action(hub.reply(request_id, answers))
+
+    # The voice stack is imported inside these routes, as in the offer route.
+    @app.get("/api/voice")
+    async def voice() -> dict[str, Any]:
+        from panvoice.voice import tts
+
+        return tts.voice_choices()
+
+    @app.put("/api/voice")
+    async def set_voice(body: VoiceRequest) -> dict[str, Any]:
+        from panvoice.voice import tts
+
+        try:
+            tts.set_agent_voice(body.agent, body.voice)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return tts.voice_choices()
+
+    @app.get("/api/voice/sample")
+    async def voice_sample(voice: str) -> Response:
+        from panvoice.voice import tts
+
+        try:
+            wav = await asyncio.to_thread(tts.sample, voice)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"voice engine unavailable: {exc}") from exc
+        return Response(wav, media_type="audio/wav")
 
     @app.get("/api/push/key")
     async def push_key() -> dict[str, str]:

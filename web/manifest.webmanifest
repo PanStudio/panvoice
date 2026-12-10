@@ -1,7 +1,7 @@
 {
   "name": "PanVoice",
   "short_name": "PanVoice",
-  "description": "Voice and inbox line to your PanCode coding agent.",
+  "description": "Voice and inbox line to your coding agents.",
   "start_url": "/#call",
   "scope": "/",
   "display": "standalone",

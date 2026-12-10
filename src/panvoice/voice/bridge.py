@@ -18,6 +18,7 @@ from loguru import logger
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    EndWorkerFrame,
     Frame,
     InterruptionFrame,
     LLMContextFrame,
@@ -78,11 +79,17 @@ _GUIDE = (
     ({"decide"}, "Say yes or no to an approval.", "Yes or no to approve"),
     ({"interrupt"}, "Say stop to stop a run.", "Stop"),
 )
-_GREETING = "Panos here. What do you need?"
+# How each agent names itself on a call.
+AGENT_NAMES = {"pancode": "Panos", "claude": "Claude Code", "codex": "Codex"}
 _OPENING_WAIT = 0.05  # seconds for the cards and pages PanCode replays at attach to arrive before a greeting
 _ACK = "On it."
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
+_DEAF = "I can't hear you right now. Use the text thread, or call me again."
 _DONE = ("idle", "ended")
+
+
+def greeting(name: str) -> str:
+    return f"{name} here. What do you need?"
 
 
 def _norm(text: str) -> str:
@@ -148,7 +155,7 @@ def format_question_speech(questions: tuple[Question, ...]) -> str:
             parts.append(text if text[-1] in ".?!" else f"{text}.")
         if q.options:
             parts.append(f"Options: {', '.join(opt.label for opt in q.options)}.")
-    return " ".join(parts) or "Panos has a question for you."
+    return " ".join(parts) or "I have a question for you."
 
 
 class LineBridge(FrameProcessor):
@@ -167,6 +174,7 @@ class LineBridge(FrameProcessor):
         self._on_heard = on_heard  # told each page id once its speech has played to the end
         self._playing: list[str] = []  # pages spoken but not yet played out
         self._line = line
+        self._agent_name = AGENT_NAMES.get(line.target.agent, "Your agent")
         self._manifest = manifest
         self._approvals: dict[str, Approval] = {}
         self._questions: dict[str, tuple[Question, ...]] = {}
@@ -190,7 +198,7 @@ class LineBridge(FrameProcessor):
     async def _greet(self) -> None:
         await asyncio.sleep(_OPENING_WAIT)
         if not self._spoken:
-            await self._speak(_GREETING)
+            await self._speak(greeting(self._agent_name))
         await self._publish()
 
     async def cleanup(self) -> None:
@@ -208,6 +216,10 @@ class LineBridge(FrameProcessor):
         if text.strip():
             self._spoken = True
             await self.push_frame(TTSSpeakFrame(text=text))
+
+    async def cannot_hear(self) -> None:
+        """Say that speech recognition failed, so the caller is not left talking into silence."""
+        await self._speak(_DEAF)
 
     async def _speak_page(self, page_id: str, text: str) -> None:
         self._playing.append(page_id)
@@ -263,6 +275,7 @@ class LineBridge(FrameProcessor):
                     "options": options if "reply" in cmds else [], "voice": "reply" in cmds}
         screen = {
             "type": "panos",
+            "name": self._agent_name,
             "state": "speaking" if self._bot_speaking else "thinking" if self._routing or self._owed else "listening",
             "card": card,
             "hints": " · ".join([hint for need, _, hint in _GUIDE if need & cmds] + ["Help"]),
@@ -331,12 +344,14 @@ class LineBridge(FrameProcessor):
                     await self._speak(clause)
             elif "say" in cmds:
                 # The ack is spoken while PanCode takes the say, which costs 100 to 500 ms on its own.
+                owed = self._owed, self._answered, self._screen
                 self._owe_answer()
                 await self._speak(_ACK)
                 try:
                     await self._line.say(text)
                 except LineError:
-                    self._owed = False
+                    # A refused say owes nothing new; the answer of a turn still running stays owed.
+                    self._owed, self._answered, self._screen = owed
                     raise
             else:
                 await self._speak("This call can only listen.")
@@ -371,6 +386,8 @@ class LineBridge(FrameProcessor):
                             self._owed = False
                             if not self._answered:
                                 await self._announce(spoken_gist(self._screen))
+                        elif phase == "idle" and self._line.target.agent != "pancode":
+                            self._owed = False  # an ACP turn that ended with nothing to say, such as a denied Codex command
                     case Said(text=text, kind="response") if self._owed:
                         self._answered = True
                         self._owed = self._phase not in _DONE
@@ -396,7 +413,9 @@ class LineBridge(FrameProcessor):
                     case ManifestChanged(manifest=manifest):
                         self._manifest = manifest
                     case Closed():
-                        await self._announce("The session has closed.")
+                        # Nobody is left to talk to: say so, let it play out and end the call.
+                        await self._speak("The session has closed.")
+                        await self.push_frame(EndWorkerFrame(reason="session closed"))
                 await self._publish()
         except Exception:
             logger.exception("Line event consumer failed")

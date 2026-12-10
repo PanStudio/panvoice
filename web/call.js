@@ -186,7 +186,7 @@ export class CallController {
           this._panos = msg;
           this._emit();
         } else if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
-          this.hangup({ notice: "Panos ended the call.", noticeKind: "info", notifyPeer: false });
+          this.hangup({ notice: `${this._panos?.name || "The agent"} ended the call.`, noticeKind: "info", notifyPeer: false });
         }
       } catch {}
     };

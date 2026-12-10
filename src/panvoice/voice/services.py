@@ -1,12 +1,10 @@
-"""Speech to text: Moonshine in this process, or over Lemonade, plus env configuration."""
+"""Speech to text: Moonshine in this process, or Moonshine or Whisper over Lemonade."""
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 from functools import cache
 import asyncio
 import os
-import re
 from urllib.parse import quote, urlsplit, urlunsplit
 
 import numpy as np
@@ -40,75 +38,15 @@ _LEMONADE_API_KEY = "lemonade"
 _SEGMENT_FLUSH = bytes(LEMONADE_STT_SAMPLE_RATE * 2 * 350 // 1000)
 _MOONSHINE_SILENCE_MS = 500
 
-_TOOL_TAG_PATTERNS = (
-    re.compile(r"<\|call:.*?\|>", re.DOTALL),
-    re.compile(r"<\|tool_call\|>.*?(?:<\|/tool_call\|>|$)", re.DOTALL),
-    re.compile(r"<tool_call>.*?(?:</tool_call>|$)", re.DOTALL),
-    re.compile(r"<function=[^>]*>.*?(?:</function>|$)", re.DOTALL),
-    re.compile(r"<\|[^|]*\|>"),
-)
-_TOOL_INVOCATION_START_RE = re.compile(
-    r'\b(?:brief|ask|say|interrupt|approve|answer_question)\s*[\{\(]'
-    r'|\{\s*"name"\s*:\s*"(?:brief|ask|say|interrupt|approve|answer_question)"'
-)
-_MARKDOWN_DECORATION_RE = re.compile(r"```.*?```|`([^`]*)`|\*\*([^*]+)\*\*|__([^_]+)__", re.DOTALL)
-
-
-def lemonade_realtime_url(lemonade_url: str) -> str:
+def lemonade_realtime_url(http_url: str) -> str:
     """Derive Lemonade's /realtime WebSocket URL from its OpenAI-compatible HTTP base URL."""
-    parts = urlsplit(lemonade_url)
+    parts = urlsplit(http_url)
     scheme = "wss" if parts.scheme == "https" else "ws"
     return urlunsplit((scheme, parts.netloc, "/realtime", "", ""))
 
 
-def _strip_balanced_tool_calls(text: str) -> str:
-    while match := _TOOL_INVOCATION_START_RE.search(text):
-        start = match.start()
-        open_idx = match.end() - 1
-        opener = text[open_idx]
-        if opener not in ("{", "("):
-            open_idx = text.find("{", start)
-            opener = "{"
-        closer = "}" if opener == "{" else ")"
-        depth = 0
-        end = len(text)
-        for idx in range(open_idx, len(text)):
-            ch = text[idx]
-            if ch == opener:
-                depth += 1
-            elif ch == closer:
-                depth -= 1
-                if depth == 0:
-                    end = idx + 1
-                    break
-        text = text[:start] + text[end:]
-    return text
-
-
-async def sanitize_spoken_text(text: str, _text_type: str = "*") -> str:
-    """Strip leaked tool-call markup and markdown decoration before TTS synthesis."""
-    cleaned = text
-    for pattern in _TOOL_TAG_PATTERNS:
-        cleaned = pattern.sub("", cleaned)
-    cleaned = _strip_balanced_tool_calls(cleaned)
-
-    def _unwrap_md(match: re.Match[str]) -> str:
-        return next((group for group in match.groups() if group is not None), "")
-
-    cleaned = _MARKDOWN_DECORATION_RE.sub(_unwrap_md, cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned
-
-
-@dataclass(frozen=True)
-class VoiceSettings:
-    lemonade_url: str = DEFAULT_LEMONADE_URL
-
-    @classmethod
-    def from_env(cls) -> "VoiceSettings":
-        return cls(
-            lemonade_url=os.environ.get("PANVOICE_LEMONADE_URL") or DEFAULT_LEMONADE_URL,
-        )
+def lemonade_url() -> str:
+    return os.environ.get("PANVOICE_LEMONADE_URL") or DEFAULT_LEMONADE_URL
 
 
 class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
@@ -265,7 +203,7 @@ def _moonshine():
     import moonshine_voice
     from moonshine_voice.transcriber import Transcriber
 
-    arch = moonshine_voice.ModelArch[(os.environ.get("PANVOICE_STT_MODEL") or "medium").upper() + "_STREAMING"]
+    arch = moonshine_voice.ModelArch[(os.environ.get("PANVOICE_MOONSHINE_SIZE") or "medium").upper() + "_STREAMING"]
     transcriber = Transcriber(*moonshine_voice.get_model_for_language("en", arch))
     transcriber.set_keyterms(_keyterms())
     return transcriber
@@ -308,12 +246,14 @@ class MoonshineLocalSTTService(STTService):
 
     def _flush(self) -> str:
         stream, speech_from = self._stream, self._speech_from
-        # A pass that lands exactly on the last sample leaves the held-back tail undecoded; 100 ms of
-        # silence makes the closing pass that stop() runs decode it.
-        stream.add_audio(_MOONSHINE_TAIL, LEMONADE_STT_SAMPLE_RATE)
-        lines = stream.stop().lines
-        stream.close()
-        self._open()
+        try:
+            # A pass that lands exactly on the last sample leaves the held-back tail undecoded; 100 ms of
+            # silence makes the closing pass that stop() runs decode it.
+            stream.add_audio(_MOONSHINE_TAIL, LEMONADE_STT_SAMPLE_RATE)
+            lines = stream.stop().lines
+        finally:  # a stream that failed is replaced too, so the next turn has a working one
+            stream.close()
+            self._open()
         # Lines that ended before this speech began are noise from between turns.
         return " ".join(t for line in lines if line.start_time + line.duration >= speech_from and (t := line.text.strip()))
 
@@ -330,7 +270,9 @@ class MoonshineLocalSTTService(STTService):
         self._worker.submit(_moonshine().set_keyterms, _keyterms(files))
 
     async def cleanup(self):
-        self._worker.shutdown(wait=False, cancel_futures=True)
+        # Queued audio drains first; then the stream left open for a turn that never came closes on its own thread.
+        self._worker.submit(lambda: self._stream and self._stream.close())
+        self._worker.shutdown(wait=False)
         await super().cleanup()
 
     async def run_stt(self, audio: bytes):
@@ -349,7 +291,11 @@ class MoonshineLocalSTTService(STTService):
             self.create_task(self._finalize(), "moonshine-final")
 
     async def _finalize(self) -> None:
-        raw = await asyncio.get_running_loop().run_in_executor(self._worker, self._flush)
+        try:
+            raw = await asyncio.get_running_loop().run_in_executor(self._worker, self._flush)
+        except Exception as exc:
+            await self.push_error(f"Moonshine failed on a turn: {exc}", exception=exc)
+            raw = ""
         text = fix_vocabulary(self._session_files(raw))
         if not text:
             if not self._speaking:
@@ -384,7 +330,9 @@ def preload() -> None:
     _engine()
 
 
-def create_stt(settings: VoiceSettings, target: Target | None = None) -> STTService:
+def create_stt(target: Target | None = None) -> STTService:
+    """The call's recognizer. PANVOICE_STT_ENGINE picks it: moonshine-local (PANVOICE_MOONSHINE_SIZE tiny, small or
+    medium), or moonshine or whisper on Lemonade (PANVOICE_STT_MODEL names the Lemonade model)."""
     engine = _engine()
     if engine == "moonshine-local":
         return MoonshineLocalSTTService(target=target)
@@ -393,13 +341,13 @@ def create_stt(settings: VoiceSettings, target: Target | None = None) -> STTServ
         # Whole-utterance HTTP transcription: the most accurate, but 1 to 5 s on a shared NPU.
         return OpenAISTTService(
             api_key=_LEMONADE_API_KEY,
-            base_url=settings.lemonade_url,
+            base_url=lemonade_url(),
             settings=OpenAISTTService.Settings(model=model, language=Language.EN),
             ttfs_p99_latency=2.0,
         )
     return LemonadeRealtimeSTTService(
         api_key=_LEMONADE_API_KEY,
-        base_url=lemonade_realtime_url(settings.lemonade_url),
+        base_url=lemonade_realtime_url(lemonade_url()),
         model=model,
         language=Language.EN,
         target=target,

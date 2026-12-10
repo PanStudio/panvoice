@@ -1,10 +1,11 @@
-const CACHE_NAME = "panvoice-shell-v3";
+const CACHE_NAME = "panvoice-shell-v4";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/styles.css",
   "/app.js",
   "/start.js",
+  "/voices.js",
   "/api.js",
   "/call.js",
   "/push.js",
@@ -83,15 +84,15 @@ self.addEventListener("push", (event) => {
     body = raw.text || "Panos wants a word.";
     tag = `page-${raw.page_id || data.session}`;
   } else if (kind === "question") {
-    title = "Panos has a question";
+    title = "Question for you";
     body = data.question || "Open PanVoice to reply.";
     tag = data.request_id ? `question-${data.request_id}` : "panvoice-question";
   } else if (isRun) {
-    title = kind === "run.failed" ? "Panos · Run failed" : "Panos · Run finished";
+    title = kind === "run.failed" ? "Run failed" : "Run finished";
     body = data.summary || "Session run update.";
     tag = data.run_id ? `run-${data.run_id}` : `run-${data.session || "update"}`;
   } else {
-    title = data.tool ? `Panos · ${data.tool}` : "Panos needs a decision";
+    title = data.tool ? `Approve ${data.tool}?` : "Approval needed";
     body = data.reason || "Open PanVoice to respond.";
     tag = data.request_id ? `approval-${data.request_id}` : "panvoice-alert";
     if (data.request_id) actions.push({ action: "approve", title: "Approve" });

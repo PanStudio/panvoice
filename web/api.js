@@ -55,6 +55,7 @@ export const sayToSession = (session, text, host = null) =>
     method: "POST",
     body: { text },
   });
+export const endSession = (session) => requestJson(`/api/agents/sessions/${encodeURIComponent(session)}`, { method: "DELETE" });
 export const decideApproval = (requestId, allow) =>
   requestJson(`/api/approvals/${encodeURIComponent(requestId)}`, { method: "POST", body: { allow: Boolean(allow) } });
 export const replyQuestion = (requestId, answers) =>

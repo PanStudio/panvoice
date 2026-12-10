@@ -95,14 +95,19 @@ PanCode's full classifier, so look at the card before you say yes to a command.
 
 ## Voice
 
-Speech runs in the daemon on the CPU: Moonshine listens and Pocket TTS speaks.
-Change it in `~/.config/panvoice/env`, then `systemctl --user restart panvoice`.
+Speech runs in the daemon on the CPU: Moonshine listens and Phonon speaks.
+Each coding agent has its own voice, picked from ten in the app's Voices tab
+(PanCode Russell, Claude Code Hadley, Codex Miles by default); the pick is
+stored in `voice.json` in the state directory and every call uses it. The
+variables below live in `~/.config/panvoice/env`; restart with
+`systemctl --user restart panvoice` after a change.
 
 | Variable | Values | Default |
 | --- | --- | --- |
-| `PANVOICE_TTS_ENGINE` | `pocket`, `phonon`, `kokoro` | `pocket` |
-| `PANVOICE_TTS_VOICE` | a voice of that engine | `jane`, `Hadley`, `af_heart` |
+| `PANVOICE_TTS_ENGINE` | `phonon`, `kokoro` | `phonon` |
+| `PANVOICE_TTS_VOICE` | PanCode's default Phonon voice | `Russell` |
 | `PANVOICE_STT_ENGINE` | `moonshine-local`, `moonshine`, `whisper` | `moonshine-local` |
+| `PANVOICE_MOONSHINE_SIZE` | `tiny`, `small`, `medium` | `medium` |
 | `PANVOICE_STT_KEYTERMS` | comma-separated words to listen for | none |
 
 `kokoro`, `moonshine` and `whisper` run on a Lemonade server at
