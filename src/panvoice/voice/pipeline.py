@@ -1,5 +1,7 @@
 """Pipecat 1.18 voice pipeline runner for a single SmallWebRTC call."""
 
+from collections.abc import Sequence
+
 from aiortc import rtcrtpreceiver
 from loguru import logger
 
@@ -32,11 +34,13 @@ _JitterBuffer = rtcrtpreceiver.JitterBuffer
 rtcrtpreceiver.JitterBuffer = lambda capacity, prefetch=0, is_video=False: _JitterBuffer(capacity, min(prefetch, 2), is_video)
 
 
-async def run_call(connection: SmallWebRTCConnection, line: Line, manifest: Manifest) -> None:
-    """Run one voice call on an opened line over SmallWebRTC until the peer disconnects."""
+async def run_call(
+    connection: SmallWebRTCConnection, line: Line, manifest: Manifest, pages: Sequence[tuple[str, str]] = ()
+) -> None:
+    """Run one voice call on an opened line over SmallWebRTC until the peer disconnects; pages are spoken first."""
     settings = VoiceSettings.from_env()
     try:
-        bridge = LineBridge(line, manifest)
+        bridge = LineBridge(line, manifest, pages)
         transport = SmallWebRTCTransport(
             webrtc_connection=connection,
             params=TransportParams(

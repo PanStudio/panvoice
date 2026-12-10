@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 # What a line can accept. A manifest lists the subset this session admits now.
-COMMANDS = frozenset({"say", "talk", "ask", "brief", "interrupt", "decide", "reply"})
+COMMANDS = frozenset({"say", "talk", "ask", "brief", "interrupt", "decide", "reply", "page.ack"})
 
 # PanCode's action classes (pancode src/domains/safety/action-classifier.ts:47). A spoken
 # yes answers these; every other class, unknown included, waits for a tap on a screen.
@@ -151,6 +151,16 @@ class Closed:
     reason: str
 
 
+@dataclass(frozen=True)
+class Page:
+    """The agent wants the operator. The text is written for the ear: the push body and a call's first line."""
+
+    page_id: str
+    text: str
+    urgency: str  # "low" is quiet, "normal" buzzes, "high" buzzes and stays until handled
+    expires_at: float  # epoch seconds
+
+
 LineEvent = (
     Said
     | Phase
@@ -161,6 +171,7 @@ LineEvent = (
     | RunEvent
     | ManifestChanged
     | Closed
+    | Page
 )
 
 
@@ -237,5 +248,6 @@ class Line(Protocol):
     async def interrupt(self) -> str: ...
     async def decide(self, request_id: str, allow: bool) -> str: ...
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str: ...
+    async def ack_page(self, page_id: str) -> None: ...  # only where the manifest lists page.ack
     def events(self) -> AsyncIterator[LineEvent]: ...
     async def close(self) -> None: ...

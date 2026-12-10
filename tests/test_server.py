@@ -9,7 +9,8 @@ import httpx
 import pytest
 import uvicorn
 
-from panvoice.server import create_app
+from panvoice.push import PushService
+from panvoice.server import WatchHub, create_app
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -169,3 +170,35 @@ async def test_identity_rules_and_dev_bypass(monkeypatch, tmp_path, caplog):
                 assert (await client.post(speak[0], json=speak[1], headers=mallory)).status_code == 403
             async with httpx.AsyncClient(transport=remote, base_url="http://100.64.0.9") as rclient:
                 assert (await rclient.post(speak[0], json=speak[1], headers=bearer)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_pages_push_by_urgency_ack_and_no_double_push_after_restart(monkeypatch, tmp_path):
+    acks = tmp_path / "acks"
+    monkeypatch.setenv("PANVOICE_PANCODE", FAKE_PANCODE)
+    monkeypatch.setenv("FAKE_PANCODE_ACK_FILE", str(acks))
+    pushed: list[dict] = []
+
+    async def notify(payload: dict) -> bool:
+        pushed.append(payload)
+        return True
+
+    # The second hub is a daemon restart; the fake replays every page to it, as PanCode does for an ack it lost.
+    for attach in (1, 2):
+        hub = WatchHub(PushService(state_dir=tmp_path / "state"))
+        monkeypatch.setattr(hub._push, "notify", notify)
+        await hub.watch("s1")
+        for _ in range(60):
+            if acks.exists() and len(acks.read_text().split()) == 3 * attach:
+                break
+            await asyncio.sleep(0.05)
+        await hub.close()
+
+    assert sorted((p["page_id"], p["urgency"], p["quiet"]) for p in pushed) == [
+        ("pg-high", "high", False), ("pg-low", "low", True), ("pg-normal", "normal", False),
+    ]
+    assert sorted(acks.read_text().split()) == sorted(["pg-high", "pg-low", "pg-normal"] * 2)
+    assert stat.S_IMODE(os.stat(tmp_path / "state" / "pages.json").st_mode) == 0o600
+    assert len(hub.open_page_events()) == 3
+    assert sorted(hub.take_pages("s1", None)) == [(f"pg-{u}", f"I need you on pg-{u}.") for u in ("high", "low", "normal")]
+    assert hub.take_pages("s1", None) == [] and hub.open_page_events() == []

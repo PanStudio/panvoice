@@ -39,6 +39,7 @@ from panvoice.line import (
     LineEvent,
     Manifest,
     ManifestChanged,
+    Page,
     Phase,
     QuestionClosed,
     QuestionOpened,
@@ -236,6 +237,11 @@ class WatchHub:
         self._rewatch_interval = rewatch_interval if rewatch_interval is not None else _rewatch_interval_secs()
         self._watched_path = self._push.state_dir / "watched.json"
         self._watched: dict[tuple[str | None, str], float] = self._load_watched()
+        # Pages handed to Web Push, by pageId, until they expire: a replayed page is acked, never pushed twice.
+        # "heard" turns true once a call to that session has spoken the page.
+        self._pages_path = self._push.state_dir / "pages.json"
+        self._pages: dict[str, dict[str, Any]] = self._load_pages()
+        self._page_tasks: set[asyncio.Task[None]] = set()
         self._close_reasons: dict[tuple[str | None, str], str] = {}
         self._entries: dict[tuple[str | None, str], _WatchedEntry] = {}
         self._approvals: dict[str, tuple[str | None, str]] = {}
@@ -263,6 +269,40 @@ class WatchHub:
             for item in raw
             if isinstance(item, dict) and isinstance(item.get("session"), str) and item["session"].strip()
         }
+
+    def _load_pages(self) -> dict[str, dict[str, Any]]:
+        with suppress(OSError, ValueError):
+            return json.loads(self._pages_path.read_text(encoding="utf-8"))
+        return {}
+
+    def _save_pages(self) -> None:
+        self._pages = {pid: rec for pid, rec in self._pages.items() if rec["expires_at"] > time.time()}
+        write_private_file(self._pages_path, json.dumps(self._pages).encode("utf-8"))
+
+    async def _deliver_page(self, entry: _WatchedEntry, page: Page) -> None:
+        host, session = entry.key
+        if page.page_id not in self._pages:
+            record = {
+                "type": "page", "session": session, "host": host, "page_id": page.page_id, "text": page.text,
+                "urgency": page.urgency, "expires_at": page.expires_at, "heard": False,
+            }
+            if not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
+                return  # no push service took it, so it stays unacked and PanCode replays it to the next attach
+            self._pages[page.page_id] = record
+            self._save_pages()
+            self._broadcast(record)
+        if "page.ack" in entry.manifest.commands:
+            with suppress(LineError):
+                await entry.line.ack_page(page.page_id)
+
+    def take_pages(self, session: str, host: str | None) -> list[tuple[str, str]]:
+        """Unheard pages for a session as (pageId, text), oldest first, now marked heard by the call that asks."""
+        taken = [rec for rec in self.open_page_events() if (rec["session"], rec["host"]) == (session, host)]
+        for rec in taken:
+            rec["heard"] = True
+        if taken:
+            self._save_pages()
+        return [(rec["page_id"], rec["text"]) for rec in taken]
 
     def _save_watched(self) -> None:
         # ACP sessions die with the daemon, so only PanCode sessions are persisted for re-watching.
@@ -394,6 +434,12 @@ class WatchHub:
         host, session = entry.key
         try:
             async for event in entry.line.events():
+                if isinstance(event, Page):
+                    if event.expires_at > time.time():
+                        task = asyncio.create_task(self._deliver_page(entry, event))
+                        self._page_tasks.add(task)
+                        task.add_done_callback(self._page_tasks.discard)
+                    continue
                 if isinstance(event, ManifestChanged):
                     entry.manifest = event.manifest
                 payload = _serialize_event(session, host, event, role=entry.line.role)
@@ -476,6 +522,9 @@ class WatchHub:
     def open_question_events(self) -> list[dict[str, Any]]:
         return [ev for entry in self._entries.values() for ev in entry.open_questions.values()]
 
+    def open_page_events(self) -> list[dict[str, Any]]:
+        return [rec for rec in self._pages.values() if not rec["heard"] and rec["expires_at"] > time.time()]
+
     def _find_entry(self, session: str, host: str | None = None) -> _WatchedEntry | None:
         if host is not None:
             return self._entries.get((_normalize_host(host), session))
@@ -517,6 +566,8 @@ class WatchHub:
             with suppress(asyncio.CancelledError):
                 await self._rewatch_task
         self._rewatch_task = None
+        for task in self._page_tasks:
+            task.cancel()
         self._broadcast(None)
         entries = list(self._entries.values())
         self._entries.clear()
@@ -656,7 +707,8 @@ def create_app() -> FastAPI:
 
             async def _run() -> None:
                 try:
-                    await run_call(connection, line, manifest)
+                    # A page this session sent is the call's first line, as a tap on its push expects.
+                    await run_call(connection, line, manifest, hub.take_pages(target_session, _normalize_host(host)))
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -768,7 +820,7 @@ def create_app() -> FastAPI:
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:
         async def stream() -> AsyncIterator[str]:
-            snapshots = [*hub.open_approval_events(), *hub.open_question_events()]
+            snapshots = [*hub.open_approval_events(), *hub.open_question_events(), *hub.open_page_events()]
             queue = hub.subscribe()
             try:
                 yield ": connected\n\n"

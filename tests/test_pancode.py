@@ -104,10 +104,10 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
     assert [ev async for ev in events] == [Closed("client left")] and line._proc.returncode == 0
 
 
-async def _call(line: AttachLine, *turns: str | Frame) -> list[str]:
+async def _call(line: AttachLine, *turns: str | Frame, pages: tuple[tuple[str, str], ...] = ()) -> list[str]:
     """Speak turns into a running bridge after the call's opening; returns everything the bridge spoke."""
     manifest = await line.open()
-    bridge = LineBridge(line, manifest)
+    bridge = LineBridge(line, manifest, pages)
     asyncio.get_running_loop().call_later(0.2, bridge.start)
     frames: list[Frame] = [SleepFrame(0.6)]
     for turn in turns:
@@ -162,10 +162,21 @@ def test_yes_or_no(utterance, verdict):
 
 
 @pytest.mark.asyncio
-async def test_router_say_fallback_and_talk_errors(monkeypatch):
+async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
     monkeypatch.setenv("FAKE_PANCODE_CEILING", "pair")
-    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests")
-    assert spoken[1:] == ["On it.", "All 8 tests passed."]
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests", "card", "what does it run", "yes")
+    assert spoken[1:] == [
+        "On it.", "All 8 tests passed.", "On it.",
+        "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
+        # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
+        "Say yes or no to the open approval, or tap it on your screen.",
+        "Approved.",
+    ]
+
+    # A call opens with the page the hub delivered, then speaks pages replayed to it, each once and never an expired one.
+    monkeypatch.setenv("FAKE_PANCODE_ACK_FILE", str(tmp_path / "acks"))
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), pages=(("pg-normal", "Tests broke."),))
+    assert spoken[:3] == ["Tests broke.", "I need you on pg-low.", "I need you on pg-high."] and "pg-old" not in " ".join(spoken)
     assert [RunEvent("run.completed", {"agentId": a}).summary() for a in ("verifier", "worker-1", "Claude Code", "")] == [
         "The verifier finished.", "Worker 1 finished.", "Claude Code finished.", "A worker finished."
     ]

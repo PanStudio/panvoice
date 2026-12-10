@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 ROLE_RANK = {"observer": 0, "approver": 1, "pair": 2}
@@ -12,6 +13,7 @@ def _commands_for(role: str, include_reply: bool) -> list[str]:
     cmds = ["hello", "brief"]
     if ROLE_RANK[role] >= ROLE_RANK["approver"]:
         cmds.extend(["ask", "approve", "deny", *(["reply"] if include_reply else [])])
+        cmds.extend(["page.ack"] if os.environ.get("FAKE_PANCODE_ACK_FILE") else [])
     if role == "pair":
         cmds.extend(["say", "interrupt", *(["talk"] if os.environ.get("FAKE_PANCODE_TALK") == "1" else [])])
     return [*cmds, "bye"]
@@ -54,6 +56,11 @@ def main() -> int:
     out(hello)
     out({"type": "replay", "blocks": [], "omitted": 0})
     out({"type": "talk.delta", "id": "stray", "text": "Never spoken."})
+    if ack_file := os.environ.get("FAKE_PANCODE_ACK_FILE"):
+        # Every attach replays the same pages, as PanCode does for pages whose ack it never got; one is expired.
+        now = int(time.time() * 1000)
+        for page_id, urgency, expires in (("pg-low", "low", 3_600_000), ("pg-normal", "normal", 3_600_000), ("pg-high", "high", 3_600_000), ("pg-old", "normal", -1)):
+            out({"type": "page", "pageId": page_id, "text": f"I need you on {page_id}.", "urgency": urgency, "ts": now, "expiresAt": now + expires})
     out({"type": "status", "status": {"phase": "streaming"}})
     out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
     out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
@@ -106,7 +113,9 @@ def main() -> int:
                 out({"type": "error", "code": "forbidden", "message": "your role cannot say", "command": "say"})
             else:
                 out({"type": "ok", "command": "say", "detail": "turn"})
-                if cmd["text"] == "run tests":
+                if cmd["text"] == "card":
+                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "bash", "actionClass": "execute", "reason": "run the tests", "consequence": []}})
+                elif cmd["text"] == "run tests":
                     out({"type": "block", "block": {"kind": "response", "text": "All 8 tests passed.", "reasoning": False, "model": "m"}})
                     out({"type": "status", "status": {"phase": "idle"}})
                 elif cmd["text"] == "downgrade" and protocol >= 2:
@@ -124,6 +133,9 @@ def main() -> int:
                 out({"type": "question.closed", "requestId": cmd["requestId"], "status": "answered"})
             else:
                 out({"type": "error", "code": "forbidden", "message": "reply not available", "command": "reply"})
+        elif t == "page.ack":
+            with open(ack_file, "a", encoding="utf-8") as f:
+                f.write(cmd["pageId"] + "\n")
         elif t == "bye":
             out({"type": "bye", "reason": "client left"})
             break

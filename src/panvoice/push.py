@@ -104,16 +104,18 @@ class PushService:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
-    async def notify(self, payload: dict[str, Any]) -> None:
+    async def notify(self, payload: dict[str, Any]) -> bool:
+        """Push to every subscription; False only when there are subscriptions and none accepted it."""
         subs = list(self._subscriptions.items())
         if not subs:
-            return
+            return True
         body = json.dumps(payload)
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         session = self._session
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         expired: list[str] = []
+        accepted: list[str] = []
 
         async def _deliver(endpoint: str, sub: dict[str, Any]) -> None:
             try:
@@ -126,6 +128,7 @@ class PushService:
                     timeout=timeout,
                     aiohttp_session=session,
                 )
+                accepted.append(endpoint)
             except WebPushException as exc:
                 if exc.status_code in (404, 410):
                     logger.info("Dropping expired push subscription %s (%s)", endpoint, exc.status_code)
@@ -139,6 +142,7 @@ class PushService:
 
         if [ep for ep in expired if self._subscriptions.pop(ep, None) is not None]:
             self._save_subscriptions()
+        return bool(accepted)
 
     async def close(self) -> None:
         for task in list(self._tasks):

@@ -9,7 +9,8 @@ answers this call is owed.
 import asyncio
 import difflib
 import re
-from collections.abc import Coroutine
+import time
+from collections.abc import Coroutine, Sequence
 
 from loguru import logger
 from pipecat.frames.frames import (
@@ -33,6 +34,7 @@ from panvoice.line import (
     LineError,
     Manifest,
     ManifestChanged,
+    Page,
     Phase,
     Question,
     QuestionClosed,
@@ -135,8 +137,10 @@ def format_question_speech(questions: tuple[Question, ...]) -> str:
 class LineBridge(FrameProcessor):
     """Takes finished user turns from the user aggregator and speaks through the TTS after it."""
 
-    def __init__(self, line: Line, manifest: Manifest) -> None:
+    def __init__(self, line: Line, manifest: Manifest, pages: Sequence[tuple[str, str]] = ()) -> None:
         super().__init__()
+        self._opening = pages  # (pageId, text) the hub delivered and this call speaks before anything else
+        self._pages = {page_id for page_id, _ in pages}
         self._line = line
         self._manifest = manifest
         self._approvals: dict[str, Approval] = {}
@@ -204,13 +208,18 @@ class LineBridge(FrameProcessor):
                 await self._line.interrupt()
                 self._owed = False
                 return await self._speak("Stopped.")
-            if self._approvals and (allow := yes_or_no(text)) is not None:
+            if self._approvals:
                 approval = next(reversed(self._approvals.values()))
-                if "decide" not in cmds or not voice_approvable(approval):
-                    return await self._speak(_TAP)
-                await self._line.decide(approval.request_id, allow)
-                self._approvals.pop(approval.request_id, None)
-                return await self._speak("Approved." if allow else "Denied.")
+                by_voice = "decide" in cmds and voice_approvable(approval)
+                if (allow := yes_or_no(text)) is not None:
+                    if not by_voice:
+                        return await self._speak(_TAP)
+                    await self._line.decide(approval.request_id, allow)
+                    self._approvals.pop(approval.request_id, None)
+                    return await self._speak("Approved." if allow else "Denied.")
+                # Without talk nothing could discuss the card, and a say would only queue behind it.
+                if by_voice and "talk" not in cmds:
+                    return await self._speak("Say yes or no to the open approval, or tap it on your screen.")
             if self._questions:
                 request_id, questions = next(reversed(self._questions.items()))
                 q = questions[0]
@@ -250,6 +259,8 @@ class LineBridge(FrameProcessor):
                 self._talk = None
 
     async def _consume_events(self) -> None:
+        for _, text in self._opening:
+            await self._speak(text)
         try:
             async for event in self._line.events():
                 match event:
@@ -278,6 +289,9 @@ class LineBridge(FrameProcessor):
                     # A completion is news unless the answer this call is owed will cover it; a failure always is.
                     case RunEvent(kind="run.completed" | "run.failed" as kind) if kind == "run.failed" or not self._owed:
                         await self._announce(event.summary())
+                    case Page(page_id=page_id, text=text) if page_id not in self._pages and event.expires_at > time.time():
+                        self._pages.add(page_id)
+                        await self._announce(text)
                     case ManifestChanged(manifest=manifest):
                         self._manifest = manifest
                     case Closed():

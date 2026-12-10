@@ -67,6 +67,8 @@ self.addEventListener("push", (event) => {
     run_id: raw.run_id || "",
     voice_approvable: Boolean(raw.voice_approvable),
   };
+  // A page buzzes unless low, and a high one stays on the lock screen until handled.
+  const isPage = kind === "page";
 
   const actions = [
     { action: "call", title: "Call" },
@@ -76,7 +78,11 @@ self.addEventListener("push", (event) => {
   let title;
   let body;
   let tag;
-  if (kind === "question") {
+  if (isPage) {
+    title = "Panos";
+    body = raw.text || "Panos wants a word.";
+    tag = `page-${raw.page_id || data.session}`;
+  } else if (kind === "question") {
     title = "Panos has a question";
     body = data.question || "Open PanVoice to reply.";
     tag = data.request_id ? `question-${data.request_id}` : "panvoice-question";
@@ -99,7 +105,7 @@ self.addEventListener("push", (event) => {
       tag,
       silent: isRun || Boolean(raw.quiet),
       renotify: !isRun,
-      requireInteraction: !isRun,
+      requireInteraction: isPage ? raw.urgency === "high" : !isRun,
       data,
       actions,
     })
@@ -150,5 +156,7 @@ self.addEventListener("notificationclick", (event) => {
     return;
   }
 
-  event.waitUntil(focusOrOpen(event.action === "call" ? `/#call${suffix}` : threadOrInbox));
+  // Tapping a page calls back: the call's first line is the page.
+  const call = event.action === "call" || (data.kind === "page" && !event.action);
+  event.waitUntil(focusOrOpen(call ? `/#call${suffix}` : threadOrInbox));
 });

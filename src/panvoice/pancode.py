@@ -29,6 +29,7 @@ from panvoice.line import (
     Manifest,
     ManifestChanged,
     Option,
+    Page,
     Phase,
     Question,
     QuestionClosed,
@@ -116,6 +117,8 @@ def _event(raw: dict[str, Any]) -> LineEvent | None:
             return QuestionClosed(raw["requestId"], raw["status"])
         case "event":
             return RunEvent(kind=raw["kind"], payload=dict(raw.get("payload") or {}))
+        case "page":
+            return Page(raw["pageId"], raw["text"], raw.get("urgency", "normal"), raw["expiresAt"] / 1000)
         case "bye":
             return Closed(raw["reason"])
     return None
@@ -217,6 +220,10 @@ class AttachLine:
             for a in answers
         ]
         return (await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers}))["detail"]
+
+    async def ack_page(self, page_id: str) -> None:
+        self._require("page.ack")
+        await self._write({"type": "page.ack", "pageId": page_id})  # PanCode sends no reply to an ack
 
     async def events(self) -> AsyncIterator[LineEvent]:
         while True:

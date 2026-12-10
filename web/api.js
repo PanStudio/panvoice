@@ -78,6 +78,7 @@ const EVENT_TYPES = new Set([
   "question",
   "question_closed",
   "run_event",
+  "page",
   "watched",
   "manifest",
   "closed",

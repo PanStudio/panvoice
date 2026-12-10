@@ -405,6 +405,7 @@ function feedSummary(ev) {
     case "question": return ev.questions?.[0]?.question || "Question opened";
     case "question_closed": return `Question ${ev.status}`;
     case "run_event": return ev.summary || ev.kind;
+    case "page": return ev.text;
     case "watched": return `Connected as ${ev.role || "pair"}`;
     case "manifest": return `Role updated: ${ev.role || ""}`;
     case "closed": return `Line closed: ${ev.reason}`;
