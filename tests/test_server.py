@@ -200,5 +200,20 @@ async def test_pages_push_by_urgency_ack_and_no_double_push_after_restart(monkey
     assert sorted(acks.read_text().split()) == sorted(["pg-high", "pg-low", "pg-normal"] * 2)
     assert stat.S_IMODE(os.stat(tmp_path / "state" / "pages.json").st_mode) == 0o600
     assert len(hub.open_page_events()) == 3
-    assert sorted(hub.take_pages("s1", None)) == [(f"pg-{u}", f"I need you on pg-{u}.") for u in ("high", "low", "normal")]
-    assert hub.take_pages("s1", None) == [] and hub.open_page_events() == []
+    assert sorted(hub.unheard_pages("s1", None)) == [(f"pg-{u}", f"I need you on pg-{u}.") for u in ("high", "low", "normal")]
+    for page_id in ("pg-high", "pg-low", "pg-normal"):
+        hub.heard(page_id)
+    assert hub.unheard_pages("s1", None) == [] and hub.open_page_events() == []
+
+    # While a call to the session is live, the call speaks a new page: it is recorded and acked, never pushed.
+    pushed.clear()
+    hub = WatchHub(PushService(state_dir=tmp_path / "live"))
+    monkeypatch.setattr(hub._push, "notify", notify)
+    hub.live_calls[(None, "s1")] += 1
+    await hub.watch("s1")
+    for _ in range(60):
+        if len(acks.read_text().split()) == 9:
+            break
+        await asyncio.sleep(0.05)
+    await hub.close()
+    assert pushed == [] and len(acks.read_text().split()) == 9 and len(hub.open_page_events()) == 3

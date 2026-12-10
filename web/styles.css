@@ -392,6 +392,18 @@ button {
 .call-title { font-size: 1.2rem; font-weight: 600; letter-spacing: -0.02em; }
 .call-subtitle { font-size: 0.88rem; color: var(--ink-muted); }
 .call-controls { gap: 12px; }
+
+/* In a call: the state reads from across a room, the open card is tappable, and the hints say what works. */
+[data-call-state="connected"] .call-subtitle { font-size: 1.6rem; font-weight: 650; letter-spacing: -0.02em; color: var(--ink); }
+.call-subtitle[data-state="thinking"] { color: var(--amber); }
+.call-subtitle[data-state="speaking"] { color: var(--live); }
+.call-card .approval-reason { font-size: 1.12rem; }
+.call-card .approval-actions > * { min-height: 58px; font-size: 1.08rem; }
+.call-hints { margin: 0; text-align: center; font-size: 1.02rem; line-height: 1.45; color: var(--ink-muted); }
+.call-hints .micro-label { display: block; margin-bottom: 3px; }
+.view-call[data-has-card] .call-stage { flex: none; min-height: 220px; gap: 14px; }
+.view-call[data-has-card] .hero-call-btn { width: 128px; height: 128px; }
+.view-call[data-has-card] .acoustic-field { transform: translate(-50%, calc(-50% - 34px)) scale(0.66); }
 .control-btn {
   min-height: 52px;
   padding: 0 18px;

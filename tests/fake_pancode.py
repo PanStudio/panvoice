@@ -64,7 +64,8 @@ def main() -> int:
     out({"type": "status", "status": {"phase": "streaming"}})
     out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
     out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
-    out({"type": "approval.open", "request": {"requestId": "r1", "tool": "bash", "actionClass": "git_destructive", "origin": {"kind": "main"}, "reason": "git reset --hard", "consequence": ["Discards local changes."]}})
+    if not os.environ.get("FAKE_PANCODE_QUIET"):
+        out({"type": "approval.open", "request": {"requestId": "r1", "tool": "bash", "actionClass": "git_destructive", "origin": {"kind": "main"}, "reason": "git reset --hard", "consequence": ["Discards local changes."]}})
     if protocol >= 2 and include_reply:
         out({"type": "question.open", "request": {"requestId": "q1", "questions": [{"question": "Which branch should I target?", "header": "Target", "options": [{"label": "main", "description": "Default branch"}, {"label": "dev", "description": "Integration branch"}], "allowFreeText": True, "multiSelect": False}]}})
     if protocol >= 2 and emit_events:

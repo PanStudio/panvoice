@@ -2,7 +2,14 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from pipecat.frames.frames import Frame, InterruptionFrame, LLMContextUserTurnFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    Frame,
+    InterruptionFrame,
+    LLMContextUserTurnFrame,
+    OutputTransportMessageUrgentFrame,
+    TTSSpeakFrame,
+)
 from pipecat.tests.utils import SleepFrame, run_test
 
 from panvoice.line import (
@@ -104,18 +111,25 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
     assert [ev async for ev in events] == [Closed("client left")] and line._proc.returncode == 0
 
 
-async def _call(line: AttachLine, *turns: str | Frame, pages: tuple[tuple[str, str], ...] = ()) -> list[str]:
-    """Speak turns into a running bridge after the call's opening; returns everything the bridge spoke."""
+async def _call(line: AttachLine, *turns: str | Frame | dict, pages: tuple[tuple[str, str], ...] = (), heard: list | None = None, screens: list | None = None) -> list[str]:
+    """Speak turns (a dict is a call-screen tap) into a running bridge after the call's opening; returns everything it spoke."""
     manifest = await line.open()
-    bridge = LineBridge(line, manifest, pages)
-    asyncio.get_running_loop().call_later(0.2, bridge.start)
+    bridge = LineBridge(line, manifest, pages, (heard if heard is not None else []).append)
+    loop = asyncio.get_running_loop()
+    loop.call_later(0.2, bridge.start)
     frames: list[Frame] = [SleepFrame(0.6)]
-    for turn in turns:
-        frames += [turn if isinstance(turn, Frame) else LLMContextUserTurnFrame(text=turn, timestamp=""), SleepFrame(0.4)]
+    for i, turn in enumerate(turns):
+        if isinstance(turn, dict):
+            loop.call_later(0.7 + 0.4 * i, lambda tap=turn: asyncio.ensure_future(bridge.tap(tap)))
+        elif not isinstance(turn, Frame):
+            turn = LLMContextUserTurnFrame(text=turn, timestamp="")
+        frames += [turn, SleepFrame(0.4)] if isinstance(turn, Frame) else [SleepFrame(0.4)]
     try:
         down, _ = await run_test(bridge, frames_to_send=frames)
     finally:
         await line.close()
+    if screens is not None:
+        screens.extend(f.message for f in down if isinstance(f, OutputTransportMessageUrgentFrame))
     return [f.text for f in down if isinstance(f, TTSSpeakFrame)]
 
 
@@ -164,19 +178,34 @@ def test_yes_or_no(utterance, verdict):
 @pytest.mark.asyncio
 async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
     monkeypatch.setenv("FAKE_PANCODE_CEILING", "pair")
-    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests", "card", "what does it run", "yes")
+    screens: list[dict] = []
+    tap_r1 = {"type": "tap", "id": "r1", "allow": False}
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests", "card", "what does it run", "yes", tap_r1, screens=screens)
     assert spoken[1:] == [
         "On it.", "All 8 tests passed.", "On it.",
         "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
         # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
         "Say yes or no to the open approval, or tap it on your screen.",
         "Approved.",
+        # A tap on the call screen decides the card that needs one.
+        "Denied.",
     ]
+    r1 = {"id": "r1", "kind": "approval", "title": "bash · git destructive", "text": "git reset --hard", "voice": False, "tap": True}
+    assert r1 in [sc["card"] for sc in screens] and screens[0]["hints"] == "Ask or tell me anything · Yes or no to approve · Stop · Help"
+    assert {sc["state"] for sc in screens} == {"listening", "thinking"} and screens[-1]["card"] is None
+
+    # With no page and no card waiting, a call opens with the greeting; help lists only what this line allows.
+    monkeypatch.setenv("FAKE_PANCODE_QUIET", "1")
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "Um, what can I say?")
+    assert spoken == ["Panos here. What do you need?", "Ask me anything or tell me what to do. Say yes or no to an approval. Say stop to stop a run."]
 
     # A call opens with the page the hub delivered, then speaks pages replayed to it, each once and never an expired one.
     monkeypatch.setenv("FAKE_PANCODE_ACK_FILE", str(tmp_path / "acks"))
-    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), pages=(("pg-normal", "Tests broke."),))
+    heard: list[str] = []
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), BotStoppedSpeakingFrame(), pages=(("pg-normal", "Tests broke."),), heard=heard)
     assert spoken[:3] == ["Tests broke.", "I need you on pg-low.", "I need you on pg-high."] and "pg-old" not in " ".join(spoken)
+    # A page is heard once its speech played out.
+    assert heard == ["pg-normal", "pg-low", "pg-high"]
     assert [RunEvent("run.completed", {"agentId": a}).summary() for a in ("verifier", "worker-1", "Claude Code", "")] == [
         "The verifier finished.", "Worker 1 finished.", "Claude Code finished.", "A worker finished."
     ]

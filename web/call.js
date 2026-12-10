@@ -3,6 +3,10 @@ import { patchOffer, postOffer } from "./api.js";
 const PING_INTERVAL_MS = 1000;
 const ICE_BATCH_MS = 40;
 const DISCONNECT_GRACE_MS = 4000;
+const METER_MS = 20;
+const REMOTE_SPEECH = 250 / 32768; // the int16 level the daemon and scripts/call.py count as speech
+const LOCAL_SPEECH = 0.02; // a phone mic hears its room above the reply threshold
+const REPLY_GAP_MS = 300; // a reply is over after this much silence
 
 export class CallController {
   constructor({ audioEl, onState, onLevel }) {
@@ -25,10 +29,12 @@ export class CallController {
     this._dc = null;
     this._localStream = null;
     this._audioCtx = null;
-    this._analyser = null;
-    this._analyserData = null;
+    this._panos = null; // the call screen the daemon sends: state, open card, hints
+    this._meters = {};
     this._meterSources = [];
-    this._rafId = null;
+    this._meterTimer = null;
+    this._spokeAt = this._replyEnd = this._hot = 0; // voice-to-voice probe: user speech end, reply end, loud ticks
+    this._statsTimer = null;
     this._pingTimer = null;
     this._disconnectTimer = null;
     this._iceTimer = null;
@@ -61,7 +67,19 @@ export class CallController {
       notice: this._notice,
       noticeKind: this._noticeKind,
       iceState: this._iceState,
+      panos: this._panos,
     };
+  }
+
+  // A tap on the call screen's card: { allow } for an approval, { option } for a question.
+  tap(id, answer) {
+    this._send({ type: "tap", id, ...answer });
+  }
+
+  _send(message) {
+    try {
+      if (this._dc?.readyState === "open") this._dc.send(JSON.stringify(message));
+    } catch {}
   }
 
   setTarget(target) {
@@ -107,6 +125,7 @@ export class CallController {
     this._notice = "";
     this._noticeKind = "info";
     this._iceState = "new";
+    this._panos = null;
     this._emit();
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -163,7 +182,10 @@ export class CallController {
       if (token !== this._token || typeof ev.data !== "string") return;
       try {
         const msg = JSON.parse(ev.data);
-        if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
+        if (msg?.type === "panos") {
+          this._panos = msg;
+          this._emit();
+        } else if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
           this.hangup({ notice: "Panos ended the call.", noticeKind: "info", notifyPeer: false });
         }
       } catch {}
@@ -176,7 +198,7 @@ export class CallController {
         this._audioEl.srcObject = remoteStream;
         this._audioEl.play().catch(() => {});
       }
-      this._attachMeter(remoteStream);
+      this._attachMeter("remote", remoteStream);
     };
 
     pc.onicecandidate = (event) => {
@@ -205,6 +227,8 @@ export class CallController {
           this._state = "connected";
           this._startedAt = Date.now();
           this._emit();
+          // RTT is known once a few connectivity checks have run.
+          this._statsTimer = setTimeout(() => this._reportIce(token), 2000);
         }
       } else if (cs === "disconnected") {
         clearTimeout(this._disconnectTimer);
@@ -220,7 +244,7 @@ export class CallController {
       }
     };
 
-    this._attachMeter(stream);
+    this._attachMeter("local", stream);
 
     try {
       const offer = await pc.createOffer();
@@ -293,6 +317,7 @@ export class CallController {
     this._muted = false;
     this._startedAt = null;
     this._iceState = "closed";
+    this._panos = null;
     this._notice = notice;
     this._noticeKind = noticeKind;
     this._onLevel?.(0);
@@ -351,53 +376,88 @@ export class CallController {
     sentinel.release().catch(() => {});
   }
 
-  _attachMeter(stream) {
-    if (!this._audioCtx || !this._onLevel) return;
+  _attachMeter(role, stream) {
+    if (!this._audioCtx) return;
     try {
-      if (!this._analyser) {
-        this._analyser = this._audioCtx.createAnalyser();
-        this._analyser.fftSize = 256;
-        this._analyser.smoothingTimeConstant = 0.78;
-        this._analyserData = new Uint8Array(this._analyser.frequencyBinCount);
-      }
+      const analyser = this._audioCtx.createAnalyser();
+      analyser.fftSize = 2048; // about 43 ms, longer than a tick, so no sample goes unseen
       const source = this._audioCtx.createMediaStreamSource(stream);
-      source.connect(this._analyser);
+      source.connect(analyser);
       this._meterSources.push(source);
-      if (!this._rafId) {
-        const tick = () => {
-          if (!this._analyser || !this.isActive()) {
-            this._rafId = null;
-            return;
-          }
-          this._analyser.getByteTimeDomainData(this._analyserData);
-          let sum = 0;
-          for (let i = 0; i < this._analyserData.length; i += 1) {
-            const v = (this._analyserData[i] - 128) / 128;
-            sum += v * v;
-          }
-          this._onLevel(Math.min(1, Math.sqrt(sum / this._analyserData.length) * 3.8));
-          this._rafId = requestAnimationFrame(tick);
-        };
-        this._rafId = requestAnimationFrame(tick);
-      }
+      this._meters[role] = { analyser, buf: new Float32Array(analyser.fftSize) };
+      this._meterTimer ||= setInterval(() => this._tickMeters(), METER_MS);
     } catch {}
   }
 
+  // Drives the level meter and measures the phone's own voice-to-voice per turn: the user's last audible
+  // sample to the first audible reply sample after it, sent to the daemon over the data channel.
+  _tickMeters() {
+    const now = performance.now();
+    let level = 0;
+    const scan = (role, threshold) => {
+      const m = this._meters[role];
+      if (!m) return null;
+      m.analyser.getFloatTimeDomainData(m.buf);
+      let first = -1, last = -1, sum = 0;
+      m.buf.forEach((v, i) => {
+        sum += v * v;
+        if (Math.abs(v) >= threshold) {
+          if (first < 0) first = i;
+          last = i;
+        }
+      });
+      level = Math.max(level, Math.sqrt(sum / m.buf.length));
+      const at = (i) => now - ((m.buf.length - 1 - i) / this._audioCtx.sampleRate) * 1000;
+      return first < 0 ? null : { first: at(first), last: at(last) };
+    };
+    const reply = scan("remote", REMOTE_SPEECH);
+    const mine = this._muted ? null : scan("local", LOCAL_SPEECH);
+    if (reply) {
+      if (now > this._replyEnd && this._spokeAt) {
+        this._send({ type: "phone-turn", v2v_ms: Math.round(reply.first - this._spokeAt) });
+        this._spokeAt = 0;
+      }
+      this._replyEnd = reply.last + REPLY_GAP_MS;
+    }
+    // Three loud ticks in a row are speech, not a click; the reply's own echo never counts.
+    this._hot = mine ? this._hot + 1 : 0;
+    if (mine && this._hot >= 3 && now > this._replyEnd) this._spokeAt = mine.last;
+    this._onLevel?.(Math.min(1, level * 3.8));
+  }
+
+  async _reportIce(token) {
+    const stats = await this._pc?.getStats().catch(() => null);
+    if (!stats || token !== this._token) return;
+    let pair = null;
+    stats.forEach((s) => {
+      if (s.type === "transport" && s.selectedCandidatePairId) pair = stats.get(s.selectedCandidatePairId);
+    });
+    if (!pair) return;
+    const end = (id) => {
+      const c = stats.get(id);
+      return c ? `${c.candidateType} ${c.address || c.ip}:${c.port}/${c.protocol}` : "?";
+    };
+    const rtt = pair.currentRoundTripTime;
+    this._send({ type: "phone-ice", pair: `${end(pair.localCandidateId)} -> ${end(pair.remoteCandidateId)}`, rtt_ms: rtt == null ? null : Math.round(rtt * 1000) });
+  }
+
   _stopMeter() {
-    cancelAnimationFrame(this._rafId);
-    this._rafId = null;
+    clearInterval(this._meterTimer);
+    this._meterTimer = null;
     for (const src of this._meterSources) {
       try { src.disconnect(); } catch {}
     }
     this._meterSources = [];
-    this._analyser = this._analyserData = null;
+    this._meters = {};
+    this._spokeAt = this._replyEnd = this._hot = 0;
   }
 
   _clearTimers() {
     clearTimeout(this._disconnectTimer);
     clearInterval(this._pingTimer);
     clearTimeout(this._iceTimer);
-    this._disconnectTimer = this._pingTimer = this._iceTimer = null;
+    clearTimeout(this._statsTimer);
+    this._disconnectTimer = this._pingTimer = this._iceTimer = this._statsTimer = null;
   }
 
   _emit() {

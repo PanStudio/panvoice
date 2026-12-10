@@ -34,9 +34,9 @@ _POCKET_THREADS = 4
 
 _SILENCE_THRESHOLD = 200
 _PRE_ROLL_BYTES = LEMONADE_TTS_SAMPLE_RATE * 2 * 40 // 1000  # 40 ms keeps soft onsets like "s" and "h"
-_CACHE_MAX_CHARS = 24
+_CACHE_MAX_CHARS = 32
 _CACHE_MAX_ENTRIES = 32
-_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.")
+_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.", "Panos here. What do you need?")
 _PHRASE_CACHE: dict[tuple[str, str, str], bytes] = {}
 
 _EXTENSIONS = {

@@ -19,6 +19,7 @@ const ICON_WAVE = `<svg viewBox="0 0 24 24" width="34" height="34" fill="none"><
 const ICON_MIC = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const ICON_MIC_OFF = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.4-1.8M5 11a7 7 0 0 0 11.5 5.4M19 11a7 7 0 0 1-.5 2.6M12 18v3m-3 0h6M3 3l18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
+const PANOS_STATES = { listening: "Listening", thinking: "Panos is thinking", speaking: "Panos is speaking" };
 const PUSH_LABELS = { enabled: "Alerts on", denied: "Blocked", "ios-install": "Add to Home" };
 const SSE_LABELS = { open: "Live", connecting: "Connecting…" };
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -67,6 +68,8 @@ const dom = {
   callTitle: $("call-title"),
   callSubtitle: $("call-subtitle"),
   callControls: $("call-controls"),
+  callCard: $("call-card"),
+  callHints: $("call-hints"),
   muteBtn: $("mute-btn"),
   muteIcon: $("mute-icon"),
   muteLabel: $("mute-label"),
@@ -169,6 +172,7 @@ const callController = new CallController({
   audioEl: dom.remoteAudio,
   onState(snapshot) {
     state.call = snapshot;
+    renderApprovalBadges();
     renderCall();
     syncCallTimer();
   },
@@ -250,7 +254,8 @@ function renderApprovalBadges() {
   const count = state.approvals.size + state.questions.size;
   dom.tabInboxBadge.textContent = String(count);
   dom.tabInboxBadge.hidden = count === 0;
-  dom.callApprovalBanner.hidden = count === 0;
+  // During a call the call screen shows its own card.
+  dom.callApprovalBanner.hidden = count === 0 || Boolean(state.call?.panos?.card);
   if (count === 0) return;
   if (state.approvals.size > 0) {
     const first = state.approvals.values().next().value;
@@ -276,6 +281,13 @@ function renderCall() {
   const targetCallable = isCallable(targetSession);
   const label = targetSession ? sessionLabel(targetSession) : "No callable session";
   dom.callTitle.textContent = label;
+  const panos = c.state === "connected" ? c.panos : null;
+  dom.callCard.hidden = !panos?.card;
+  dom.callCard.innerHTML = panos?.card ? callCardHtml(panos.card) : "";
+  dom.viewCall.toggleAttribute("data-has-card", Boolean(panos?.card));
+  dom.callHints.hidden = !panos;
+  dom.callHints.innerHTML = panos ? `<span class="micro-label">You can say</span> ${escapeHtml(panos.hints)}` : "";
+  dom.callSubtitle.dataset.state = panos && !c.muted ? panos.state : "";
 
   if (c.state === "idle") {
     const anyWatched = [...state.meta.values()].some((m) => m.watched);
@@ -285,7 +297,7 @@ function renderCall() {
     dom.heroCallBtn.disabled = !targetCallable;
     dom.heroCallBtn.setAttribute("aria-label", targetCallable ? `Call ${label}` : "No callable session");
     dom.callSubtitle.textContent = targetCallable
-      ? `Voice line · ${targetSession}`
+      ? "Tap Call to talk to Panos. On the call, say “help” anytime."
       : anyWatched
         ? "Watched session is uncallable. Type /attach pair in that terminal to reconnect."
         : "No callable session. Type /attach pair in a PanCode terminal and watch it in Inbox.";
@@ -304,9 +316,7 @@ function renderCall() {
       dom.heroCallTimer.textContent = formatDuration(c.startedAt);
       dom.heroCallTimer.hidden = false;
       dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
-      dom.callSubtitle.textContent = c.muted
-        ? "Microphone muted · Panos still speaking"
-        : "Listening · tap button or Hang up to end";
+      dom.callSubtitle.textContent = c.muted ? "Microphone muted" : PANOS_STATES[panos?.state] || "Connected";
     }
   }
 
@@ -317,6 +327,23 @@ function renderCall() {
   dom.icePill.hidden = !callController.isActive();
   if (callController.isActive()) dom.icePill.textContent = `ICE ${c.iceState}`;
   dom.callThreadLink.hidden = !targetSession;
+}
+
+// The call screen's open card. Its taps go to the call itself, so a card that needs a tap is decided in the call.
+function callCardHtml(card) {
+  const id = escapeHtml(card.id);
+  const pill = card.voice ? `<span class="tier-pill tier-pill-voice">Voice ok</span>` : `<span class="tier-pill tier-pill-tap">Tap only</span>`;
+  const actions =
+    card.kind === "approval"
+      ? card.tap
+        ? `<button type="button" class="btn-deny" data-tap-id="${id}" data-allow="false">Deny</button><button type="button" class="btn-approve" data-tap-id="${id}" data-allow="true">Approve</button>`
+        : ""
+      : (card.options || []).map((o) => `<button type="button" class="action-btn" data-tap-id="${id}" data-option="${escapeHtml(o)}">${escapeHtml(o)}</button>`).join("");
+  return `<article class="card approval-card">
+    <div class="approval-top"><span class="tool-badge">${escapeHtml(card.title)}</span>${pill}</div>
+    <p class="approval-reason">${escapeHtml(card.text)}</p>
+    ${actions ? `<div class="approval-actions">${actions}</div>` : ""}
+  </article>`;
 }
 
 function questionCardHtml(qEvent) {
@@ -759,7 +786,10 @@ document.addEventListener("click", (event) => {
   const btn = event.target.closest("button");
   if (!btn) return;
   const d = btn.dataset;
-  if (d.decide && d.requestId) {
+  if (d.tapId) {
+    btn.disabled = true;
+    callController.tap(d.tapId, d.option ? { option: d.option } : { allow: d.allow === "true" });
+  } else if (d.decide && d.requestId) {
     const allow = d.decide === "approve";
     runCardAction(state.approvals, state.deciding, d.requestId, () => decideApproval(d.requestId, allow), allow ? "Approved." : "Denied.", "Could not submit decision.");
   } else if (d.replyOption && d.questionId) {

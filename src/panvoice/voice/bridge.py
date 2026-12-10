@@ -3,21 +3,26 @@
 A finished user turn is a clear yes or no to an open voice-approvable approval, an option of an open
 question, or words for the agent: talk where the manifest lists it, streamed clause by clause into TTS,
 else say, an "On it." and the answer when it comes back. Line events speak cards, run outcomes and the
-answers this call is owed.
+answers this call is owed. The phone's call screen gets the call state, the open card and what to say over
+the data channel, and its Approve, Deny and option taps come back through tap().
 """
 
 import asyncio
 import difflib
 import re
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
+from typing import Any
 
 from loguru import logger
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     Frame,
     InterruptionFrame,
     LLMContextFrame,
     LLMContextUserTurnFrame,
+    OutputTransportMessageUrgentFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
@@ -63,6 +68,18 @@ _MARKUP_RE = re.compile(r"[`*]+|^\s*(?:#+|>|[-+*]|\d+\.)\s+")
 _CODEISH_RE = re.compile(r"\S*[/\\]\S*|\S+\.(?:py|ts|tsx|js|jsx|json|md|toml|ya?ml|sh|rs|go|txt|html|css|ipynb)\b|(?<!\S)--?\w[\w-]*")
 _SHELL_RE = re.compile(r"[|;&<>$=`{}\[\]]")
 _SENTENCE_RE = re.compile(r".+?[.!?](?=\s|$)")
+_HELP_RE = re.compile(
+    r"^(?:(?:hey|ok|okay|so|um|uh|panos)\s+)*(?:help(?: me| please)?|what can (?:i|you) (?:say|do)|what do i say"
+    r"|how does (?:this|it|this call) work|how do i use (?:this|it))$"
+)
+# What a call can do, by the commands that allow it: the spoken help answer and the call screen's hint line.
+_GUIDE = (
+    ({"talk", "say"}, "Ask me anything or tell me what to do.", "Ask or tell me anything"),
+    ({"decide"}, "Say yes or no to an approval.", "Yes or no to approve"),
+    ({"interrupt"}, "Say stop to stop a run.", "Stop"),
+)
+_GREETING = "Panos here. What do you need?"
+_OPENING_WAIT = 0.05  # seconds for the cards and pages PanCode replays at attach to arrive before a greeting
 _ACK = "On it."
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
 _DONE = ("idle", "ended")
@@ -137,10 +154,18 @@ def format_question_speech(questions: tuple[Question, ...]) -> str:
 class LineBridge(FrameProcessor):
     """Takes finished user turns from the user aggregator and speaks through the TTS after it."""
 
-    def __init__(self, line: Line, manifest: Manifest, pages: Sequence[tuple[str, str]] = ()) -> None:
+    def __init__(
+        self,
+        line: Line,
+        manifest: Manifest,
+        pages: Sequence[tuple[str, str]] = (),
+        on_heard: Callable[[str], None] = lambda _page_id: None,
+    ) -> None:
         super().__init__()
         self._opening = pages  # (pageId, text) the hub delivered and this call speaks before anything else
         self._pages = {page_id for page_id, _ in pages}
+        self._on_heard = on_heard  # told each page id once its speech has played to the end
+        self._playing: list[str] = []  # pages spoken but not yet played out
         self._line = line
         self._manifest = manifest
         self._approvals: dict[str, Approval] = {}
@@ -152,11 +177,21 @@ class LineBridge(FrameProcessor):
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
         self._user_speaking = False
         self._held: list[str] = []  # event speech that waits for the user to finish
+        self._spoken = False
+        self._routing = self._bot_speaking = False
+        self._screen_sent: dict[str, Any] = {}
         self._tasks: set[asyncio.Task[None]] = set()
 
     def start(self) -> None:
-        """Start speaking line events; call once the phone is connected."""
+        """Start speaking line events, opening with a page, an open card or a greeting; call once the phone is connected."""
         self._spawn(self._consume_events())
+        self._spawn(self._greet())
+
+    async def _greet(self) -> None:
+        await asyncio.sleep(_OPENING_WAIT)
+        if not self._spoken:
+            await self._speak(_GREETING)
+        await self._publish()
 
     async def cleanup(self) -> None:
         for task in self._tasks:
@@ -171,9 +206,15 @@ class LineBridge(FrameProcessor):
 
     async def _speak(self, text: str) -> None:
         if text.strip():
+            self._spoken = True
             await self.push_frame(TTSSpeakFrame(text=text))
 
+    async def _speak_page(self, page_id: str, text: str) -> None:
+        self._playing.append(page_id)
+        await self._announce(text)
+
     async def _announce(self, text: str) -> None:
+        self._spoken = True
         if self._user_speaking:
             self._held.append(text)
         else:
@@ -187,6 +228,14 @@ class LineBridge(FrameProcessor):
             return
         if isinstance(frame, InterruptionFrame) and self._talk is not None:
             await self._talk.cancel()
+        elif isinstance(frame, (BotStartedSpeakingFrame, BotStoppedSpeakingFrame)):
+            self._bot_speaking = isinstance(frame, BotStartedSpeakingFrame)
+            if not self._bot_speaking:
+                # A page counts as heard once the speech it was part of played out; a hangup during it leaves it unheard.
+                for page_id in self._playing:
+                    self._on_heard(page_id)
+                self._playing.clear()
+            await self._publish()
         elif isinstance(frame, UserStartedSpeakingFrame):
             self._user_speaking = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
@@ -199,10 +248,54 @@ class LineBridge(FrameProcessor):
     def _owe_answer(self) -> None:
         self._owed, self._answered, self._screen = True, False, ""
 
+    async def _publish(self) -> None:
+        """Send the call screen its state, open card and hints, when any of them changed."""
+        cmds = self._manifest.commands
+        card: dict[str, Any] | None = None
+        if self._approvals:
+            a = next(reversed(self._approvals.values()))
+            card = {"id": a.request_id, "kind": "approval", "title": f"{a.tool} · {a.action_class.replace('_', ' ')}",
+                    "text": a.reason, "voice": "decide" in cmds and voice_approvable(a), "tap": "decide" in cmds}
+        elif self._questions:
+            request_id, questions = next(reversed(self._questions.items()))
+            options = [o.label for o in questions[0].options] if len(questions) == 1 and not questions[0].multi_select else []
+            card = {"id": request_id, "kind": "question", "title": "Question", "text": questions[0].question,
+                    "options": options if "reply" in cmds else [], "voice": "reply" in cmds}
+        screen = {
+            "type": "panos",
+            "state": "speaking" if self._bot_speaking else "thinking" if self._routing or self._owed else "listening",
+            "card": card,
+            "hints": " · ".join([hint for need, _, hint in _GUIDE if need & cmds] + ["Help"]),
+        }
+        if screen != self._screen_sent:
+            self._screen_sent = screen
+            await self.push_frame(OutputTransportMessageUrgentFrame(message=screen))
+
+    async def tap(self, message: dict[str, Any]) -> None:
+        """An Approve, Deny or option tap on the call screen. A tap decides any card, voice-approvable or not."""
+        request_id, cmds = str(message.get("id")), self._manifest.commands
+        try:
+            if request_id in self._approvals and "decide" in cmds:
+                allow = message.get("allow") is True
+                await self._line.decide(request_id, allow)
+                self._approvals.pop(request_id, None)
+                await self._speak("Approved." if allow else "Denied.")
+            elif request_id in self._questions and "reply" in cmds and isinstance(option := message.get("option"), str):
+                await self._line.reply(request_id, (Answer(options=(option,)),))
+                self._questions.pop(request_id, None)
+                await self._speak("Sent.")
+        except LineError as exc:
+            await self._speak(str(exc))
+        await self._publish()
+
     async def _route(self, text: str) -> None:
         cmds = self._manifest.commands
         logger.debug("Routing user turn: {!r}", text)
+        self._routing = True
+        await self._publish()
         try:
+            if _HELP_RE.match(_norm(text)):
+                return await self._speak(" ".join(say for need, say, _ in _GUIDE if need & cmds) or "This call can only listen.")
             # Stop words interrupt a run; while the session is idle there is nothing to stop, so they are just words.
             if "interrupt" in cmds and self._phase not in ("", *_DONE) and _norm(text) in _STOP:
                 await self._line.interrupt()
@@ -237,15 +330,23 @@ class LineBridge(FrameProcessor):
                 async for clause in talk:
                     await self._speak(clause)
             elif "say" in cmds:
-                await self._line.say(text)
+                # The ack is spoken while PanCode takes the say, which costs 100 to 500 ms on its own.
                 self._owe_answer()
                 await self._speak(_ACK)
+                try:
+                    await self._line.say(text)
+                except LineError:
+                    self._owed = False
+                    raise
             else:
                 await self._speak("This call can only listen.")
         except LineError as exc:
             await self._speak(str(exc))
         except Exception:
             logger.exception("Routing a user turn failed")
+        finally:
+            self._routing = False
+            await self._publish()
 
     async def _settle(self, talk: Talk) -> None:
         """Owe the answer of a steered talk, even one the user cut off."""
@@ -259,8 +360,8 @@ class LineBridge(FrameProcessor):
                 self._talk = None
 
     async def _consume_events(self) -> None:
-        for _, text in self._opening:
-            await self._speak(text)
+        for page_id, text in self._opening:
+            await self._speak_page(page_id, text)
         try:
             async for event in self._line.events():
                 match event:
@@ -291,10 +392,11 @@ class LineBridge(FrameProcessor):
                         await self._announce(event.summary())
                     case Page(page_id=page_id, text=text) if page_id not in self._pages and event.expires_at > time.time():
                         self._pages.add(page_id)
-                        await self._announce(text)
+                        await self._speak_page(page_id, text)
                     case ManifestChanged(manifest=manifest):
                         self._manifest = manifest
                     case Closed():
                         await self._announce("The session has closed.")
+                await self._publish()
         except Exception:
             logger.exception("Line event consumer failed")

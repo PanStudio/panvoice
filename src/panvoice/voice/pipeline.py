@@ -1,6 +1,6 @@
 """Pipecat 1.18 voice pipeline runner for a single SmallWebRTC call."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from aiortc import rtcrtpreceiver
 from loguru import logger
@@ -35,12 +35,19 @@ rtcrtpreceiver.JitterBuffer = lambda capacity, prefetch=0, is_video=False: _Jitt
 
 
 async def run_call(
-    connection: SmallWebRTCConnection, line: Line, manifest: Manifest, pages: Sequence[tuple[str, str]] = ()
+    connection: SmallWebRTCConnection,
+    line: Line,
+    manifest: Manifest,
+    pages: Sequence[tuple[str, str]],
+    on_heard: Callable[[str], None],
 ) -> None:
-    """Run one voice call on an opened line over SmallWebRTC until the peer disconnects; pages are spoken first."""
+    """Run one voice call on an opened line over SmallWebRTC until the peer disconnects.
+
+    Pages are spoken first, and on_heard gets each page id once its speech played out.
+    """
     settings = VoiceSettings.from_env()
     try:
-        bridge = LineBridge(line, manifest, pages)
+        bridge = LineBridge(line, manifest, pages, on_heard)
         transport = SmallWebRTCTransport(
             webrtc_connection=connection,
             params=TransportParams(
@@ -88,9 +95,17 @@ async def run_call(
 
         @transport.event_handler("on_app_message")
         async def _on_app_message(_transport, message, _sender) -> None:
-            if isinstance(message, dict) and message.get("type") == "hangup":
-                logger.info("Voice peer hung up (pc_id={})", connection.pc_id)
-                await worker.cancel()
+            match message:
+                case {"type": "hangup"}:
+                    logger.info("Voice peer hung up (pc_id={})", connection.pc_id)
+                    await worker.cancel()
+                case {"type": "tap"}:
+                    await bridge.tap(message)
+                # The phone measures its own voice-to-voice, end of the user's speech to the first audible reply sample.
+                case {"type": "phone-turn", "v2v_ms": ms}:
+                    logger.info("phone turn: v2v={}ms", ms)
+                case {"type": "phone-ice", "pair": pair, "rtt_ms": rtt}:
+                    logger.info("phone ice: {} rtt={}ms", pair, rtt)
 
         @transport.event_handler("on_client_disconnected")
         async def _on_client_disconnected(_transport, _client) -> None:

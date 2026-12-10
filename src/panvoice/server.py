@@ -10,6 +10,7 @@ import re
 import secrets
 import socket
 import time
+from collections import Counter
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -238,9 +239,10 @@ class WatchHub:
         self._watched_path = self._push.state_dir / "watched.json"
         self._watched: dict[tuple[str | None, str], float] = self._load_watched()
         # Pages handed to Web Push, by pageId, until they expire: a replayed page is acked, never pushed twice.
-        # "heard" turns true once a call to that session has spoken the page.
+        # "heard" turns true once a call to that session has played the page to the end.
         self._pages_path = self._push.state_dir / "pages.json"
         self._pages: dict[str, dict[str, Any]] = self._load_pages()
+        self.live_calls: Counter[tuple[str | None, str]] = Counter()  # calls in progress, by (host, session)
         self._page_tasks: set[asyncio.Task[None]] = set()
         self._close_reasons: dict[tuple[str | None, str], str] = {}
         self._entries: dict[tuple[str | None, str], _WatchedEntry] = {}
@@ -286,7 +288,8 @@ class WatchHub:
                 "type": "page", "session": session, "host": host, "page_id": page.page_id, "text": page.text,
                 "urgency": page.urgency, "expires_at": page.expires_at, "heard": False,
             }
-            if not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
+            # A live call to the session speaks the page itself, so the phone does not buzz mid-call.
+            if not self.live_calls[entry.key] and not await self._push.notify({**record, "kind": "page", "quiet": page.urgency == "low"}):
                 return  # no push service took it, so it stays unacked and PanCode replays it to the next attach
             self._pages[page.page_id] = record
             self._save_pages()
@@ -295,14 +298,14 @@ class WatchHub:
             with suppress(LineError):
                 await entry.line.ack_page(page.page_id)
 
-    def take_pages(self, session: str, host: str | None) -> list[tuple[str, str]]:
-        """Unheard pages for a session as (pageId, text), oldest first, now marked heard by the call that asks."""
-        taken = [rec for rec in self.open_page_events() if (rec["session"], rec["host"]) == (session, host)]
-        for rec in taken:
+    def unheard_pages(self, session: str, host: str | None) -> list[tuple[str, str]]:
+        """Unheard pages for a session as (pageId, text), oldest first."""
+        return [(r["page_id"], r["text"]) for r in self.open_page_events() if (r["session"], r["host"]) == (session, host)]
+
+    def heard(self, page_id: str) -> None:
+        if (rec := self._pages.get(page_id)) is not None and not rec["heard"]:
             rec["heard"] = True
-        if taken:
             self._save_pages()
-        return [(rec["page_id"], rec["text"]) for rec in taken]
 
     def _save_watched(self) -> None:
         # ACP sessions die with the daemon, so only PanCode sessions are persisted for re-watching.
@@ -706,14 +709,17 @@ def create_app() -> FastAPI:
             connected = True
 
             async def _run() -> None:
+                key = (_normalize_host(host), target_session)
+                hub.live_calls[key] += 1
                 try:
                     # A page this session sent is the call's first line, as a tap on its push expects.
-                    await run_call(connection, line, manifest, hub.take_pages(target_session, _normalize_host(host)))
+                    await run_call(connection, line, manifest, hub.unheard_pages(target_session, key[0]), hub.heard)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
                     logger.exception("Voice call failed for pc_id=%s", connection.pc_id)
                 finally:
+                    hub.live_calls[key] -= 1
                     call_lines.discard(line)
                     await line.close()
 
