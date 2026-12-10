@@ -43,7 +43,6 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
     try:
         m1, m2 = await line1.open(), await line2.open()
         assert m1 == m2 and m1.commands == frozenset({"say", "brief", "interrupt", "decide"})
-        assert "screen" in m1.instruction.lower() and "aloud" in m1.instruction.lower()
         with pytest.raises(LineError):
             await line1.ask("side question")
         with pytest.raises(LineError):

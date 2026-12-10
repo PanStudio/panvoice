@@ -26,7 +26,6 @@ from panvoice.pancode import AttachLine
 from panvoice.voice.bridge import LineBridge, match_option, spoken_gist
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
-EXPECTED_INSTRUCTION = "You are the voice of Panos. Relay, do not answer for it."
 
 
 async def _take(aiter, count: int) -> list:
@@ -44,7 +43,7 @@ async def test_role_downgrade_capabilities_and_v1_fallback(monkeypatch):
     try:
         manifest = await pair_line.open()
         assert pair_line.role == "approver"
-        assert manifest == Manifest(commands=frozenset({"brief", "ask", "decide"}), instruction=EXPECTED_INSTRUCTION)
+        assert manifest == Manifest(commands=frozenset({"brief", "ask", "decide"}))
         with pytest.raises(LineError, match="cannot say"):
             await pair_line.say("status update")
         with pytest.raises(LineError, match="cannot interrupt"):
@@ -96,7 +95,7 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
         assert await anext(events) == QuestionClosed("q1", "answered")
 
         assert await line.say("downgrade") == "turn"
-        assert await anext(events) == ManifestChanged(Manifest(commands=frozenset({"brief"}), instruction=EXPECTED_INSTRUCTION))
+        assert await anext(events) == ManifestChanged(Manifest(commands=frozenset({"brief"})))
         with pytest.raises(LineError, match="cannot say"):
             await line.say("too late")
     finally:

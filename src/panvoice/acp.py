@@ -47,11 +47,6 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 ACP_COMMANDS = frozenset({"say", "brief", "interrupt", "decide"})
-ACP_INSTRUCTION = (
-    "This coding agent writes its responses for a screen rather than a phone call. "
-    "Summarize what it reports for the ear in one or two short spoken sentences. "
-    "Never read code, file paths, diffs, or command lines aloud."
-)
 
 # Maps ACP toolCall.kind onto PanCode's action classes; unknown always requires a screen tap.
 TOOL_KIND_TO_ACTION_CLASS: dict[str, str] = {
@@ -267,7 +262,7 @@ class _AcpSession:
         self.target: Target | None = None
         self.title: str = Path(cwd).name
         self.capabilities: dict[str, Any] = {}
-        self.manifest = Manifest(commands=ACP_COMMANDS, instruction=ACP_INSTRUCTION)
+        self.manifest = Manifest(commands=ACP_COMMANDS)
 
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None

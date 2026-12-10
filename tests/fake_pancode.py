@@ -6,7 +6,6 @@ import sys
 from pathlib import Path
 
 ROLE_RANK = {"observer": 0, "approver": 1, "pair": 2}
-INSTRUCTION = "You are the voice of Panos. Relay, do not answer for it."
 
 
 def _commands_for(role: str, include_reply: bool) -> list[str]:
@@ -51,7 +50,7 @@ def main() -> int:
 
     hello: dict = {"type": "hello", "clientId": "c1", "sessionId": args[2], "role": granted}
     if protocol >= 2:
-        hello["manifest"] = {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}
+        hello["manifest"] = {"commands": _commands_for(granted, include_reply)}
     out(hello)
     out({"type": "replay", "blocks": [], "omitted": 0})
     out({"type": "talk.delta", "id": "stray", "text": "Never spoken."})
@@ -112,7 +111,7 @@ def main() -> int:
                     out({"type": "status", "status": {"phase": "idle"}})
                 elif cmd["text"] == "downgrade" and protocol >= 2:
                     granted = "observer"
-                    out({"type": "role", "role": granted, "manifest": {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}})
+                    out({"type": "role", "role": granted, "manifest": {"commands": _commands_for(granted, include_reply)}})
                 elif cmd["text"] == "close_me":
                     out({"type": "bye", "reason": "operator closed"})
                     break

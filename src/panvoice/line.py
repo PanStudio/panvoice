@@ -39,7 +39,6 @@ class Target:
 @dataclass(frozen=True)
 class Manifest:
     commands: frozenset[str]  # subset of COMMANDS
-    instruction: str = ""  # how the front-agent speaks for this agent, written by the agent
 
 
 @dataclass(frozen=True)

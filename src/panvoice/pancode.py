@@ -84,7 +84,7 @@ def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:
             for name in wire.get("commands", ())
             if name in ("approve", "deny") or name in COMMANDS
         }
-        return Manifest(commands=frozenset(cmds), instruction=str(wire.get("instruction", "")))
+        return Manifest(commands=frozenset(cmds))
     return Manifest(commands=ROLE_COMMANDS.get(raw.get("role", ""), frozenset()))
 
 
