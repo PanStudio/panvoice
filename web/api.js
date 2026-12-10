@@ -84,6 +84,13 @@ export async function decideApproval(requestId, allow) {
   });
 }
 
+export async function replyQuestion(requestId, answers) {
+  return requestJson(`/api/questions/${encodeURIComponent(requestId)}`, {
+    method: "POST",
+    body: { answers },
+  });
+}
+
 export async function postOffer({ sdp, type, pc_id, session, host }) {
   const payload = { sdp, type };
   if (pc_id) payload.pc_id = pc_id;
@@ -175,6 +182,57 @@ export function normalizeEvent(raw, fallbackType = null) {
       ts,
     };
   }
+  if (type === "question") {
+    return {
+      type: "question",
+      session,
+      host: raw.host || null,
+      request_id: raw.request_id || raw.requestId || "",
+      questions: Array.isArray(raw.questions) ? raw.questions : [],
+      ts,
+    };
+  }
+  if (type === "question_closed") {
+    return {
+      type: "question_closed",
+      session,
+      request_id: raw.request_id || raw.requestId || "",
+      status: raw.status || "closed",
+      ts,
+    };
+  }
+  if (type === "run_event") {
+    return {
+      type: "run_event",
+      session,
+      host: raw.host || null,
+      kind: raw.kind || "",
+      payload: raw.payload && typeof raw.payload === "object" ? raw.payload : {},
+      summary: raw.summary || raw.kind || "Run update",
+      ts,
+    };
+  }
+  if (type === "watched") {
+    return {
+      type: "watched",
+      session,
+      host: raw.host || null,
+      role: raw.role || "",
+      commands: Array.isArray(raw.commands) ? raw.commands : [],
+      watched_at: typeof raw.watched_at === "number" ? raw.watched_at : Date.now() / 1000,
+      ts,
+    };
+  }
+  if (type === "manifest") {
+    return {
+      type: "manifest",
+      session,
+      host: raw.host || null,
+      role: raw.role || "",
+      commands: Array.isArray(raw.commands) ? raw.commands : [],
+      ts,
+    };
+  }
   if (type === "closed") {
     return {
       type: "closed",
@@ -212,7 +270,18 @@ export function connectEvents({ onEvent, onStatus }) {
   };
   es.onmessage = handleMessage(null);
 
-  for (const name of ["said", "phase", "approval", "approval_closed", "closed"]) {
+  for (const name of [
+    "said",
+    "phase",
+    "approval",
+    "approval_closed",
+    "question",
+    "question_closed",
+    "run_event",
+    "watched",
+    "manifest",
+    "closed",
+  ]) {
     es.addEventListener(name, handleMessage(name));
   }
 

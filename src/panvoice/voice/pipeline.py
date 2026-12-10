@@ -7,7 +7,7 @@ from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.observers.base_observer import BaseObserver
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
-from pipecat.processors.aggregators.llm_context import LLMContext, NOT_GIVEN
+from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
@@ -19,7 +19,7 @@ from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
-from panvoice.line import Line, Manifest
+from panvoice.line import Line
 from panvoice.voice.bridge import LineBridge, build_system_prompt
 from panvoice.voice.latency import TurnLatencyObserver
 from panvoice.voice.services import (
@@ -33,16 +33,14 @@ from panvoice.voice.services import (
 AUDIO_IN_SAMPLE_RATE = 16000
 
 
-async def run_call(connection: SmallWebRTCConnection, line: Line | None) -> None:
+async def run_call(connection: SmallWebRTCConnection, line: Line) -> None:
     """Run one voice call over SmallWebRTC until the peer disconnects."""
     settings = VoiceSettings.from_env()
-    manifest: Manifest | None = None
     bridge: LineBridge | None = None
 
     try:
-        if line is not None:
-            manifest = await line.open()
-            bridge = LineBridge(line, manifest)
+        manifest = await line.open()
+        bridge = LineBridge(line, manifest)
 
         transport = SmallWebRTCTransport(
             webrtc_connection=connection,
@@ -58,8 +56,7 @@ async def run_call(connection: SmallWebRTCConnection, line: Line | None) -> None
         llm = create_llm(settings, system_instruction=build_system_prompt(manifest))
         tts = create_tts(settings)
 
-        tools = bridge.build_tools() if bridge is not None else NOT_GIVEN
-        context = LLMContext(tools=tools)
+        context = LLMContext(tools=bridge.build_tools())
         context_aggregator = LLMContextAggregatorPair(
             context,
             user_params=LLMUserAggregatorParams(
@@ -83,9 +80,7 @@ async def run_call(connection: SmallWebRTCConnection, line: Line | None) -> None
             ]
         )
 
-        observers: list[BaseObserver] = [TurnLatencyObserver()]
-        if bridge is not None:
-            observers.append(bridge.observer)
+        observers: list[BaseObserver] = [TurnLatencyObserver(), bridge.observer]
 
         worker = PipelineWorker(
             pipeline,
@@ -102,14 +97,19 @@ async def run_call(connection: SmallWebRTCConnection, line: Line | None) -> None
         @transport.event_handler("on_client_connected")
         async def _on_client_connected(_transport, _client) -> None:
             logger.info("Voice peer connected (pc_id={})", connection.pc_id)
-            if bridge is not None:
-                bridge.start(worker)
+            bridge.start(worker)
+
+        @transport.event_handler("on_app_message")
+        async def _on_app_message(_transport, message, _sender) -> None:
+            if isinstance(message, dict) and message.get("type") == "hangup":
+                logger.info("Voice peer hung up (pc_id={})", connection.pc_id)
+                await bridge.stop()
+                await worker.cancel()
 
         @transport.event_handler("on_client_disconnected")
         async def _on_client_disconnected(_transport, _client) -> None:
             logger.info("Voice peer disconnected (pc_id={})", connection.pc_id)
-            if bridge is not None:
-                await bridge.stop()
+            await bridge.stop()
             await worker.cancel()
 
         # Disable signal handlers because run_call runs inside the FastAPI/uvicorn event loop.
@@ -119,5 +119,4 @@ async def run_call(connection: SmallWebRTCConnection, line: Line | None) -> None
     finally:
         if bridge is not None:
             await bridge.stop()
-        if line is not None:
-            await line.close()
+        await line.close()

@@ -1,4 +1,4 @@
-const CACHE_NAME = "panvoice-shell-v1";
+const CACHE_NAME = "panvoice-shell-v2";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -65,24 +65,50 @@ self.addEventListener("push", (event) => {
   }
 
   const raw = payload?.data && typeof payload.data === "object" ? payload.data : payload;
+  const kind = raw.kind || (raw.request_id || raw.requestId ? "approval" : "alert");
   const data = {
+    kind,
     session: raw.session || raw.session_id || "",
     host: raw.host || null,
     request_id: raw.request_id || raw.requestId || "",
     tool: raw.tool || "",
+    action_class: raw.action_class || raw.actionClass || "",
     reason: raw.reason || "",
+    question: raw.question || "",
+    summary: raw.summary || "",
+    run_id: raw.run_id || raw.runId || "",
     voice_approvable: Boolean(raw.voice_approvable ?? raw.voiceApprovable ?? false),
   };
 
-  const title = payload.title || (data.tool ? `Panos · ${data.tool}` : "Panos needs a decision");
-  const body = payload.body || data.reason || "Open PanVoice to respond.";
-
+  let title;
+  let body;
+  let tag;
+  let silent = Boolean(raw.quiet);
+  let requireInteraction = true;
+  let renotify = true;
   const actions = [
     { action: "call", title: "Call" },
     { action: "reply", title: "Reply" },
   ];
-  if (data.request_id) {
-    actions.push({ action: "approve", title: "Approve" });
+
+  if (kind === "question") {
+    title = payload.title || "Panos has a question";
+    body = payload.body || data.question || "Open PanVoice to reply.";
+    tag = data.request_id ? `question-${data.request_id}` : "panvoice-question";
+  } else if (kind === "run.completed" || kind === "run.failed") {
+    title = payload.title || (kind === "run.failed" ? "Panos · Run failed" : "Panos · Run finished");
+    body = payload.body || data.summary || "Session run update.";
+    tag = data.run_id ? `run-${data.run_id}` : `run-${data.session || "update"}`;
+    silent = true;
+    requireInteraction = false;
+    renotify = false;
+  } else {
+    title = payload.title || (data.tool ? `Panos · ${data.tool}` : "Panos needs a decision");
+    body = payload.body || data.reason || "Open PanVoice to respond.";
+    tag = data.request_id ? `approval-${data.request_id}` : "panvoice-alert";
+    if (data.request_id) {
+      actions.push({ action: "approve", title: "Approve" });
+    }
   }
 
   event.waitUntil(
@@ -90,9 +116,10 @@ self.addEventListener("push", (event) => {
       body,
       icon: "/icons/icon-192.png",
       badge: "/icons/icon-192.png",
-      tag: data.request_id ? `approval-${data.request_id}` : "panvoice-alert",
-      renotify: true,
-      requireInteraction: true,
+      tag,
+      silent,
+      renotify,
+      requireInteraction,
       data,
       actions,
     })

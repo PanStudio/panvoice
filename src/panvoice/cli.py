@@ -9,8 +9,21 @@ import argparse
 import asyncio
 import sys
 
-from panvoice.line import ApprovalClosed, ApprovalOpened, Closed, LineError, Phase, Said, Target
-from panvoice.line import voice_approvable
+from panvoice.line import (
+    Answer,
+    ApprovalClosed,
+    ApprovalOpened,
+    Closed,
+    LineError,
+    ManifestChanged,
+    Phase,
+    QuestionClosed,
+    QuestionOpened,
+    RunEvent,
+    Said,
+    Target,
+    voice_approvable,
+)
 from panvoice.pancode import AttachLine, list_sessions
 
 
@@ -33,7 +46,8 @@ async def _text(target: Target, role: str) -> int:
         print(f"attach refused: {e}\nIn the session, run /attach {role} first.", file=sys.stderr)
         return 1
     print(f"on the line as {line.role}: {', '.join(sorted(manifest.commands)) or 'listen only'}", file=sys.stderr)
-    pending: list[str] = []
+    pending_approvals: list[str] = []
+    pending_questions: list[str] = []
 
     async def show() -> None:
         async for event in line.events():
@@ -43,13 +57,26 @@ async def _text(target: Target, role: str) -> int:
                 case Phase(phase=phase):
                     print(f"  [{phase}]", file=sys.stderr)
                 case ApprovalOpened(approval=a):
-                    pending.append(a.request_id)
+                    pending_approvals.append(a.request_id)
                     tier = "voice ok" if voice_approvable(a) else "needs a tap"
                     print(f"\n! {a.tool} ({a.action_class}, {tier}): {a.reason}  /yes or /no")
                 case ApprovalClosed(request_id=rid, status=status):
-                    if rid in pending:
-                        pending.remove(rid)
+                    if rid in pending_approvals:
+                        pending_approvals.remove(rid)
                     print(f"  approval {status}", file=sys.stderr)
+                case QuestionOpened(request_id=rid, questions=questions):
+                    pending_questions.append(rid)
+                    for idx, q in enumerate(questions):
+                        opts = f" [{', '.join(o.label for o in q.options)}]" if q.options else ""
+                        print(f"\n? [{idx}] {q.question}{opts}  (/reply <text>)")
+                case QuestionClosed(request_id=rid, status=status):
+                    if rid in pending_questions:
+                        pending_questions.remove(rid)
+                    print(f"  question {status}", file=sys.stderr)
+                case RunEvent(kind=kind, payload=payload):
+                    print(f"  [{kind}] {payload}", file=sys.stderr)
+                case ManifestChanged(manifest=updated):
+                    print(f"  role {line.role}: {', '.join(sorted(updated.commands)) or 'listen only'}", file=sys.stderr)
                 case Closed(reason=reason):
                     print(f"line closed: {reason}", file=sys.stderr)
 
@@ -58,8 +85,16 @@ async def _text(target: Target, role: str) -> int:
         while (text := await loop.run_in_executor(None, sys.stdin.readline)) != "":
             text = text.strip()
             try:
-                if text in ("/yes", "/no") and pending:
-                    print(f"  {await line.decide(pending[-1], text == '/yes')}", file=sys.stderr)
+                if text in ("/yes", "/no") and pending_approvals:
+                    print(f"  {await line.decide(pending_approvals[-1], text == '/yes')}", file=sys.stderr)
+                elif text == "/brief":
+                    print(f"\nPanos: {await line.brief()}")
+                elif text.startswith("/ask "):
+                    print(f"\nPanos: {await line.ask(text[5:].strip())}")
+                elif text == "/interrupt":
+                    print(f"  {await line.interrupt()}", file=sys.stderr)
+                elif text.startswith("/reply ") and pending_questions:
+                    print(f"  {await line.reply(pending_questions[-1], (Answer(text=text[7:].strip()),))}", file=sys.stderr)
                 elif text:
                     print(f"  {await line.say(text)}", file=sys.stderr)
             except LineError as e:

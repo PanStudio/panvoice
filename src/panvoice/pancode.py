@@ -1,21 +1,24 @@
-"""The PanCode line, over PanCode's attach protocol (v1).
+"""The PanCode line, over PanCode's attach protocol (v2 with v1 fallback).
 
 A PanCode terminal session admits attach clients after its operator runs
 `/attach observe|approve|pair`; that word is the most this line can do.
-`pancode session attach <id> --json` relays the protocol as NDJSON on stdio, so
-a session on another machine is reached by running it over ssh.
+`pancode session attach <id> --json --protocol 2` relays the protocol as NDJSON
+on stdio, so a session on another machine is reached by running it over ssh.
 
 Wire source: pancode src/domains/attach/protocol.ts (events and commands),
-src/cli/session-attach.ts (stdio relay), src/interactive/attach-host.ts (say
-steers a running turn, starts one when idle, is refused while a card is open).
+src/cli/session-attach.ts (stdio relay), src/interactive/attach-host.ts.
 """
 
 import asyncio
 import json
 import shlex
 from collections.abc import AsyncIterator, Sequence
+from pathlib import Path
+from typing import Any
 
 from panvoice.line import (
+    COMMANDS,
+    Answer,
     Approval,
     ApprovalClosed,
     ApprovalOpened,
@@ -23,7 +26,13 @@ from panvoice.line import (
     LineError,
     LineEvent,
     Manifest,
+    ManifestChanged,
+    Option,
     Phase,
+    Question,
+    QuestionClosed,
+    QuestionOpened,
+    RunEvent,
     Said,
     Target,
 )
@@ -51,10 +60,49 @@ async def list_sessions(host: str | None = None, pancode: str = "pancode") -> li
     out, err = await proc.communicate()
     if proc.returncode != 0:
         raise LineError(err.decode().strip() or f"session list exited {proc.returncode}")
-    return [s for s in json.loads(out)["sessions"] if s["state"] == "live"]
+    data = json.loads(out)
+    state_dir = Path(data.get("stateDir") or (Path.home() / ".local" / "state" / "pancode"))
+    live: list[dict] = []
+    for item in data["sessions"]:
+        if item.get("state") != "live":
+            continue
+        session = dict(item)
+        if not isinstance(session.get("attachAvailable"), bool) and host is None:
+            sock = state_dir / "live" / f"{session['id']}.attach.sock"
+            session["attachAvailable"] = sock.is_socket()
+        live.append(session)
+    return live
 
 
-def _event(raw: dict) -> LineEvent | None:
+def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:
+    wire_manifest = raw.get("manifest")
+    if isinstance(wire_manifest, dict):
+        cmds: set[str] = set()
+        for name in wire_manifest.get("commands", ()):
+            if name in ("approve", "deny"):
+                cmds.add("decide")
+            elif name in COMMANDS:
+                cmds.add(name)
+        instruction = str(wire_manifest.get("instruction", ""))
+        return Manifest(commands=frozenset(cmds), instruction=instruction)
+    return Manifest(commands=ROLE_COMMANDS.get(raw.get("role", ""), frozenset()))
+
+
+def _parse_question(raw: dict[str, Any]) -> Question:
+    options = tuple(
+        Option(label=str(opt["label"]), description=str(opt.get("description", "")))
+        for opt in (raw.get("options") or ())
+    )
+    return Question(
+        question=str(raw["question"]),
+        header=str(raw.get("header", "")),
+        options=options,
+        allow_free_text=bool(raw.get("allowFreeText", True)),
+        multi_select=bool(raw.get("multiSelect", False)),
+    )
+
+
+def _event(raw: dict[str, Any]) -> LineEvent | None:
     match raw.get("type"):
         case "block" if raw["block"]["kind"] in RELAYED_BLOCKS:
             block = raw["block"]
@@ -68,41 +116,123 @@ def _event(raw: dict) -> LineEvent | None:
             )
         case "approval.closed":
             return ApprovalClosed(raw["requestId"], raw["status"])
+        case "question.open":
+            r = raw["request"]
+            questions = tuple(_parse_question(q) for q in r.get("questions", ()))
+            return QuestionOpened(request_id=r["requestId"], questions=questions)
+        case "question.closed":
+            return QuestionClosed(request_id=raw["requestId"], status=raw["status"])
+        case "event":
+            return RunEvent(kind=raw["kind"], payload=dict(raw.get("payload") or {}))
         case "bye":
             return Closed(raw["reason"])
     return None
+
+
+def _rejected_protocol_flag(stderr: str) -> bool:
+    return "--protocol" in stderr.lower()
 
 
 class AttachLine:
     def __init__(self, target: Target, role: str = "pair", label: str = "panvoice", pancode: str = "pancode"):
         self.target = target
         self.role = role
-        self._args = ["session", "attach", target.session_id, "--role", role, "--label", label, "--json"]
+        self._base_args = ["session", "attach", target.session_id, "--role", role, "--label", label, "--json"]
         self._pancode = pancode
+        self._version = 2
+        self._manifest = Manifest(commands=frozenset())
         self._proc: asyncio.subprocess.Process | None = None
         self._events: asyncio.Queue[LineEvent] = asyncio.Queue()
-        self._replies: dict[str, asyncio.Queue[dict]] = {"say": asyncio.Queue(), "approve": asyncio.Queue(), "deny": asyncio.Queue()}
-        self._hello: asyncio.Future[dict] | None = None
-        self._reader: asyncio.Task | None = None
+        self._replies: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._hello: asyncio.Future[dict[str, Any]] | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._closed = False
+        self._reset_reply_queues()
 
-    async def open(self) -> Manifest:
+    def _reset_reply_queues(self) -> None:
+        self._replies = {
+            name: asyncio.Queue()
+            for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")
+        }
+
+    async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
+        self._closed = False
+        self._events = asyncio.Queue()
+        self._reset_reply_queues()
         self._proc = await asyncio.create_subprocess_exec(
-            *command(self.target.host, self._args, self._pancode),
+            *command(self.target.host, args, self._pancode),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         self._hello = asyncio.get_running_loop().create_future()
         self._reader = asyncio.create_task(self._read())
-        hello = await self._hello
+        return await self._hello
+
+    async def open(self) -> Manifest:
+        try:
+            hello = await self._spawn_and_hello([*self._base_args, "--protocol", "2"])
+        except LineError as exc:
+            if self._reader is not None:
+                await self._reader
+            if not _rejected_protocol_flag(str(exc)):
+                raise
+            # Older pancode installs exit with a usage error on --protocol before sending hello.
+            hello = await self._spawn_and_hello(self._base_args)
+
+        self._version = int(hello.get("v", 1))
         self.role = hello["role"]
-        return Manifest(commands=ROLE_COMMANDS[self.role])
+        self._manifest = _manifest_from_wire(hello)
+        return self._manifest
+
+    def _require(self, command_name: str) -> None:
+        if command_name not in self._manifest.commands:
+            raise LineError(f"role {self.role} cannot {command_name}")
 
     async def say(self, text: str) -> str:
-        return await self._send({"type": "say", "text": text})
+        self._require("say")
+        reply = await self._send({"type": "say", "text": text})
+        return reply["detail"]
+
+    async def ask(self, question: str) -> str:
+        self._require("ask")
+        reply = await self._send({"type": "ask", "question": question})
+        if reply.get("type") == "answer":
+            status = reply.get("status")
+            if status == "answered":
+                return reply["text"]
+            if status == "aborted" and reply.get("text"):
+                return reply["text"]
+            raise LineError(reply.get("reason") or f"ask {status}")
+        raise LineError(reply.get("message", "unexpected ask response"))
+
+    async def brief(self) -> str:
+        self._require("brief")
+        reply = await self._send({"type": "brief"})
+        return reply["text"]
+
+    async def interrupt(self) -> str:
+        self._require("interrupt")
+        reply = await self._send({"type": "interrupt"})
+        return reply["detail"]
 
     async def decide(self, request_id: str, allow: bool) -> str:
-        return await self._send({"type": "approve" if allow else "deny", "requestId": request_id})
+        self._require("decide")
+        reply = await self._send({"type": "approve" if allow else "deny", "requestId": request_id})
+        return reply["detail"]
+
+    async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
+        self._require("reply")
+        wire_answers: list[dict[str, Any]] = []
+        for answer in answers:
+            item: dict[str, Any] = {}
+            if answer.options:
+                item["options"] = list(answer.options)
+            if answer.text:
+                item["text"] = answer.text
+            wire_answers.append(item)
+        reply = await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers})
+        return reply["detail"]
 
     async def events(self) -> AsyncIterator[LineEvent]:
         while True:
@@ -115,35 +245,58 @@ class AttachLine:
         if self._proc is None or self._proc.returncode is not None:
             return
         try:
-            self._proc.stdin.write(b'{"v":1,"type":"bye"}\n')
+            assert self._proc.stdin is not None
+            self._proc.stdin.write((json.dumps({"v": self._version, "type": "bye"}) + "\n").encode())
             await self._proc.stdin.drain()
             self._proc.stdin.close()
             await asyncio.wait_for(self._proc.wait(), 5)
-        except (TimeoutError, ConnectionError):
+        except (TimeoutError, ConnectionError, BrokenPipeError):
             self._proc.kill()
+            await self._proc.wait()
 
-    async def _send(self, cmd: dict) -> str:
-        self._proc.stdin.write((json.dumps({"v": 1, **cmd}) + "\n").encode())
+    async def _send(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        if self._closed or self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
+            raise LineError("line is closed")
+        self._proc.stdin.write((json.dumps({"v": self._version, **cmd}) + "\n").encode())
         await self._proc.stdin.drain()
         reply = await self._replies[cmd["type"]].get()
-        if reply["type"] == "error":
+        if reply.get("type") == "error":
             raise LineError(reply["message"])
-        return reply["detail"]
+        return reply
 
     async def _read(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None and self._proc.stderr is not None
+        assert self._hello is not None
+        closed_sent = False
         async for line in self._proc.stdout:
             raw = json.loads(line)
             match raw.get("type"):
                 case "hello":
-                    self._hello.set_result(raw)
+                    if not self._hello.done():
+                        self._hello.set_result(raw)
+                case "role":
+                    self.role = raw["role"]
+                    self._manifest = _manifest_from_wire(raw)
+                    self._events.put_nowait(ManifestChanged(self._manifest))
+                case "brief":
+                    self._replies["brief"].put_nowait(raw)
+                case "answer":
+                    self._replies["ask"].put_nowait(raw)
                 case "ok" | "error" if raw.get("command") in self._replies:
                     self._replies[raw["command"]].put_nowait(raw)
                 case "error" if not self._hello.done():
                     self._hello.set_exception(LineError(raw["message"]))
                 case _:
                     if (event := _event(raw)) is not None:
+                        if isinstance(event, Closed):
+                            closed_sent = True
                         self._events.put_nowait(event)
         reason = (await self._proc.stderr.read()).decode().strip() or "attach ended"
+        await self._proc.wait()
+        self._closed = True
         if not self._hello.done():
             self._hello.set_exception(LineError(reason))
-        self._events.put_nowait(Closed(reason))
+        for queue in self._replies.values():
+            queue.put_nowait({"type": "error", "message": reason})
+        if not closed_sent:
+            self._events.put_nowait(Closed(reason))

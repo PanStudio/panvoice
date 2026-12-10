@@ -1,31 +1,158 @@
 #!/usr/bin/env python3
-"""Fake `pancode session attach <id> --role R --json`: attach protocol v1 on stdio, host ceiling = approver."""
+"""Fake `pancode` CLI: speaks attach protocol v2 with --protocol 2, and v1 without it."""
 import json
+import os
 import sys
+from pathlib import Path
+
+ROLE_RANK = {"observer": 0, "approver": 1, "pair": 2}
+INSTRUCTION = "You are the voice of Panos. Relay, do not answer for it."
 
 
-def out(o):
-    print(json.dumps({"v": 1, **o}), flush=True)
+def _commands_for(role: str, include_reply: bool) -> list[str]:
+    cmds = ["hello", "brief"]
+    if ROLE_RANK[role] >= ROLE_RANK["approver"]:
+        cmds.extend(["ask", "approve", "deny"])
+        if include_reply:
+            cmds.append("reply")
+    if role == "pair":
+        cmds.extend(["say", "interrupt"])
+    cmds.append("bye")
+    return cmds
 
 
-args = sys.argv[1:]
-role = args[args.index("--role") + 1]
-granted = role if role in ("observer", "approver") else "approver"
-out({"type": "hello", "clientId": "c1", "sessionId": args[2], "role": granted})
-out({"type": "replay", "blocks": [], "omitted": 0})
-out({"type": "status", "status": {"phase": "streaming"}})
-out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
-out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
-out({"type": "approval.open", "request": {"requestId": "r1", "tool": "bash", "actionClass": "git_destructive",
-     "origin": {"kind": "main"}, "reason": "git reset --hard", "consequence": ["Discards local changes."]}})
-for line in sys.stdin:
-    cmd = json.loads(line)
-    t = cmd["type"]
-    if t == "say":
-        out({"type": "error", "code": "role", "message": "your role cannot say", "command": "say"})
-    elif t in ("approve", "deny"):
-        out({"type": "ok", "command": t, "detail": "answered", "requestId": cmd["requestId"]})
-        out({"type": "approval.closed", "requestId": cmd["requestId"], "status": "granted" if t == "approve" else "denied"})
-    elif t == "bye":
-        out({"type": "bye", "reason": "client left"})
-        break
+def main() -> int:
+    args = sys.argv[1:]
+    if args[:2] == ["session", "list"]:
+        print(json.dumps({"sessions": []}), flush=True)
+        return 0
+
+    if os.environ.get("FAKE_PANCODE_V1_ONLY") == "1" and "--protocol" in args:
+        print("pancode session attach: unexpected flag: --protocol", file=sys.stderr, flush=True)
+        return 2
+
+    refuse_file = os.environ.get("FAKE_PANCODE_REFUSE_FILE")
+    if refuse_file and Path(refuse_file).exists():
+        print("pancode session attach: session is not open for attach", file=sys.stderr, flush=True)
+        return 1
+
+    protocol = 1
+    if "--protocol" in args:
+        protocol = int(args[args.index("--protocol") + 1])
+
+    role = args[args.index("--role") + 1]
+    ceiling = os.environ.get("FAKE_PANCODE_CEILING", "approver")
+    granted = role if ROLE_RANK[role] <= ROLE_RANK[ceiling] else ceiling
+    include_reply = os.environ.get("FAKE_PANCODE_REPLY") == "1"
+    emit_events = os.environ.get("FAKE_PANCODE_EMIT_EVENTS") == "1"
+
+    def out(obj: dict) -> None:
+        print(json.dumps({"v": protocol, **obj}), flush=True)
+
+    hello: dict = {"type": "hello", "clientId": "c1", "sessionId": args[2], "role": granted}
+    if protocol >= 2:
+        hello["manifest"] = {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}
+    out(hello)
+    out({"type": "replay", "blocks": [], "omitted": 0})
+    out({"type": "status", "status": {"phase": "streaming"}})
+    out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
+    out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
+    out(
+        {
+            "type": "approval.open",
+            "request": {
+                "requestId": "r1",
+                "tool": "bash",
+                "actionClass": "git_destructive",
+                "origin": {"kind": "main"},
+                "reason": "git reset --hard",
+                "consequence": ["Discards local changes."],
+            },
+        }
+    )
+    if protocol >= 2 and include_reply:
+        out(
+            {
+                "type": "question.open",
+                "request": {
+                    "requestId": "q1",
+                    "questions": [
+                        {
+                            "question": "Which branch should I target?",
+                            "header": "Target",
+                            "options": [
+                                {"label": "main", "description": "Default branch"},
+                                {"label": "dev", "description": "Integration branch"},
+                            ],
+                            "allowFreeText": True,
+                            "multiSelect": False,
+                        }
+                    ],
+                },
+            }
+        )
+    if protocol >= 2 and emit_events:
+        out({"type": "event", "kind": "run.completed", "payload": {"runId": "run-1", "agentId": "worker-1", "outcome": "succeeded"}})
+        out({"type": "event", "kind": "run.failed", "payload": {"runId": "run-2", "agentId": "worker-2", "reason": "timeout"}})
+        out({"type": "event", "kind": "job.changed", "payload": {"jobId": "job-1", "state": "running"}})
+
+    for line in sys.stdin:
+        cmd = json.loads(line)
+        t = cmd["type"]
+        if cmd.get("v") != protocol:
+            out({"type": "error", "code": "unsupported-version", "message": "version mismatch", "command": t})
+            continue
+        if t == "brief" and protocol >= 2:
+            out({"type": "brief", "text": "I'm running tests."})
+        elif t == "ask" and protocol >= 2:
+            if ROLE_RANK[granted] < ROLE_RANK["approver"]:
+                out({"type": "error", "code": "forbidden", "message": "your role cannot ask", "command": "ask"})
+            elif cmd["question"] == "fail":
+                out({"type": "answer", "status": "failed", "reason": "side question failed"})
+            else:
+                out({"type": "answer", "status": "answered", "text": f"Answer: {cmd['question']}", "truncated": False})
+        elif t == "interrupt" and protocol >= 2:
+            if granted != "pair":
+                out({"type": "error", "code": "forbidden", "message": "your role cannot interrupt", "command": "interrupt"})
+            else:
+                out({"type": "ok", "command": "interrupt", "detail": "cancelled"})
+        elif t == "say":
+            if granted != "pair":
+                out({"type": "error", "code": "forbidden", "message": "your role cannot say", "command": "say"})
+            else:
+                out({"type": "ok", "command": "say", "detail": "turn"})
+                if cmd["text"] == "downgrade" and protocol >= 2:
+                    granted = "observer"
+                    out(
+                        {
+                            "type": "role",
+                            "role": granted,
+                            "manifest": {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION},
+                        }
+                    )
+                elif cmd["text"] == "close_me":
+                    out({"type": "bye", "reason": "operator closed"})
+                    break
+        elif t in ("approve", "deny"):
+            out({"type": "ok", "command": t, "detail": "answered", "requestId": cmd["requestId"]})
+            out(
+                {
+                    "type": "approval.closed",
+                    "requestId": cmd["requestId"],
+                    "status": "granted" if t == "approve" else "denied",
+                }
+            )
+        elif t == "reply" and protocol >= 2:
+            if include_reply and ROLE_RANK[granted] >= ROLE_RANK["approver"]:
+                out({"type": "ok", "command": "reply", "detail": "answered", "requestId": cmd["requestId"]})
+                out({"type": "question.closed", "requestId": cmd["requestId"], "status": "answered"})
+            else:
+                out({"type": "error", "code": "forbidden", "message": "reply not available", "command": "reply"})
+        elif t == "bye":
+            out({"type": "bye", "reason": "client left"})
+            break
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

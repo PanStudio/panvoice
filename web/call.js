@@ -97,6 +97,13 @@ export class CallController {
     if (this.isActive()) return;
     if (target) this.setTarget(target);
 
+    if (!this._target.session) {
+      this._notice = "Select a callable session first. Type /attach pair in its terminal and watch it in Inbox.";
+      this._noticeKind = "warn";
+      this._emit();
+      return;
+    }
+
     if (!navigator.mediaDevices?.getUserMedia || typeof RTCPeerConnection === "undefined") {
       this._notice = "Microphone or WebRTC is unavailable in this browser context (HTTPS required).";
       this._noticeKind = "error";
@@ -191,7 +198,7 @@ export class CallController {
       try {
         const msg = JSON.parse(ev.data);
         if (msg?.type === "signalling" && msg?.message?.type === "peerLeft") {
-          this.hangup({ notice: "Panos ended the call.", noticeKind: "info" });
+          this.hangup({ notice: "Panos ended the call.", noticeKind: "info", notifyPeer: false });
         }
       } catch {
         // Ignore non-JSON channel messages.
@@ -296,39 +303,61 @@ export class CallController {
     this._emit();
   }
 
-  hangup({ notice = "", noticeKind = "info" } = {}) {
+  hangup({ notice = "", noticeKind = "info", notifyPeer = true } = {}) {
     this._token += 1;
     this._clearTimers();
     this._stopMeter();
 
-    if (this._dc) {
-      try {
-        this._dc.close();
-      } catch {
-        // Ignore already-closed channel.
-      }
-      this._dc = null;
-    }
-
-    if (this._pc) {
-      try {
-        this._pc.onicecandidate = null;
-        this._pc.ontrack = null;
-        this._pc.onconnectionstatechange = null;
-        this._pc.oniceconnectionstatechange = null;
-        this._pc.close();
-      } catch {
-        // Ignore close errors.
-      }
-      this._pc = null;
-    }
-
+    const dc = this._dc;
+    const pc = this._pc;
+    const localStream = this._localStream;
+    this._dc = null;
+    this._pc = null;
     this._pcId = null;
     this._pendingCandidates = [];
+    this._localStream = null;
 
-    if (this._localStream) {
-      this._localStream.getTracks().forEach((t) => t.stop());
-      this._localStream = null;
+    if (pc) {
+      pc.onicecandidate = null;
+      pc.ontrack = null;
+      pc.onconnectionstatechange = null;
+      pc.oniceconnectionstatechange = null;
+    }
+
+    const closeTransport = () => {
+      if (dc) {
+        try {
+          dc.close();
+        } catch {
+          // Ignore already-closed channel.
+        }
+      }
+      if (pc) {
+        try {
+          pc.close();
+        } catch {
+          // Ignore close errors.
+        }
+      }
+      if (localStream) {
+        localStream.getTracks().forEach((t) => t.stop());
+      }
+    };
+
+    if (notifyPeer && dc?.readyState === "open") {
+      if (localStream) {
+        for (const track of localStream.getAudioTracks()) {
+          track.enabled = false;
+        }
+      }
+      try {
+        dc.send(JSON.stringify({ type: "hangup" }));
+      } catch {
+        // Channel closing.
+      }
+      setTimeout(closeTransport, 80);
+    } else {
+      closeTransport();
     }
 
     if (this._audioEl) {
