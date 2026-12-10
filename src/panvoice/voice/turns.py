@@ -59,7 +59,8 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
     Smart Turn judges the audio. When it calls the turn complete but the transcript ends on a word
     that promises more ("on the", "and", "um"), the stop waits until hold_secs after the speaker
     went quiet; speaking again inside that window keeps the turn open. A turn whose speech the
-    recognizer finalized as empty ends at once instead of stalling for the 5 s turn timeout.
+    recognizer finalized as empty, or never transcribed before the STT safety net, ends then
+    instead of stalling for the 5 s turn timeout.
     """
 
     def __init__(self, *, hold_secs: float = 1.5, **kwargs):
@@ -83,7 +84,7 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
         await super()._handle_vad_user_stopped_speaking(frame)
 
     async def _maybe_report_user_turn_stopped(self):
-        if self._turn_complete and self._transcript_finalized and not self._text:
+        if self._turn_complete and not self._text and (self._transcript_finalized or self._timeout_expired):
             await self.report_user_turn_stopped()
         else:
             await super()._maybe_report_user_turn_stopped()

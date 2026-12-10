@@ -3,7 +3,6 @@
 from dataclasses import dataclass
 import os
 import re
-import time
 from urllib.parse import quote, urlsplit, urlunsplit
 
 from loguru import logger
@@ -29,7 +28,9 @@ DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 LEMONADE_STT_SAMPLE_RATE = 16000
 LEMONADE_TTS_SAMPLE_RATE = 24000
 _LEMONADE_API_KEY = "lemonade"
-_COMMIT_FLUSH = bytes(LEMONADE_STT_SAMPLE_RATE * 2 * 350 // 1000)
+# Moonshine holds back its last ~300 ms until more audio arrives; 350 ms of silence flushes it.
+_SEGMENT_FLUSH = bytes(LEMONADE_STT_SAMPLE_RATE * 2 * 350 // 1000)
+_MOONSHINE_SILENCE_MS = 500
 
 _TOOL_TAG_PATTERNS = (
     re.compile(r"<\|call:.*?\|>", re.DOTALL),
@@ -127,11 +128,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             **kwargs,
         )
         self._vad_speaking = False
-        self._commit_pending = False
-        self._turn_transcribed = False
-        self._audio_since_transcript = False
-        self._last_transcript = ""
-        self._last_transcript_at = 0.0
+        self._awaiting_final = False
 
     @property
     def send_sample_rate(self) -> int:
@@ -142,23 +139,16 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         if not self._server_vad_enabled:
             if isinstance(frame, VADUserStartedSpeakingFrame):
                 self._vad_speaking = True
-                self._turn_transcribed = False
-                self._audio_since_transcript = False
-                self._commit_pending = False
+                self._awaiting_final = False
                 await super().process_frame(frame, direction)
                 return
             if isinstance(frame, VADUserStoppedSpeakingFrame):
                 self._vad_speaking = False
-                # Avoid a redundant commit when Moonshine already finalized the speech segment.
+                self._awaiting_final = True
                 await super(OpenAIRealtimeSTTService, self).process_frame(frame, direction)
-                if self._turn_transcribed and not self._audio_since_transcript:
-                    await self._clear_audio_buffer()
-                    await self.push_frame(TranscriptionFinalizedFrame())
-                else:
-                    self._commit_pending = True
-                    # Moonshine holds back its last ~300 ms until more audio arrives; silence flushes it.
-                    await self._send_audio(_COMMIT_FLUSH)
-                    await self._commit_audio_buffer()
+                # No commit: a commit answers at once with a transcript missing its last words, then
+                # again with all of them. Silence makes Moonshine close the segment itself, exactly once.
+                await self._send_audio(_SEGMENT_FLUSH)
                 return
         await super().process_frame(frame, direction)
 
@@ -182,13 +172,13 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             self._websocket = None
 
     async def _send_session_update(self):
-        # Silence threshold stays above local Silero VAD (0.2s) so local VAD commits first.
+        # Moonshine closes a segment only once our VAD stop (0.2 s of silence) plus the flush pass this.
         await self._ws_send(
             {
                 "type": "session.update",
                 "session": {
                     "model": self._settings.model,
-                    "turn_detection": {"silence_duration_ms": 800},
+                    "turn_detection": {"silence_duration_ms": _MOONSHINE_SILENCE_MS},
                 },
             }
         )
@@ -196,8 +186,6 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
     async def _send_audio(self, audio: bytes):
         if not self._session_ready:
             return
-        if self._vad_speaking and audio:
-            self._audio_since_transcript = True
         await super()._send_audio(audio)
 
     async def _handle_speech_started(self, evt: dict):
@@ -215,21 +203,15 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         await super()._handle_transcription_delta(evt)
 
     async def _handle_transcription_completed(self, evt: dict):
-        if not self._server_vad_enabled and not self._vad_speaking and not self._commit_pending:
+        # After our VAD stopped, the next completed segment is the last one: its transcript is final.
+        finalized, self._awaiting_final = self._awaiting_final, False
+        if not self._server_vad_enabled and not self._vad_speaking and not finalized:
             return
         transcript = fix_vocabulary(evt.get("transcript", "").strip())
-        finalized = self._commit_pending
-        self._commit_pending = False
-        now = time.monotonic()
-        if not transcript or (transcript == self._last_transcript and now - self._last_transcript_at < 1.5):
+        if not transcript:
             if finalized:
-                # Tell the turn strategy nothing more is coming, so an empty turn closes now.
                 await self.push_frame(TranscriptionFinalizedFrame())
             return
-        self._turn_transcribed = True
-        self._audio_since_transcript = False
-        self._last_transcript = transcript
-        self._last_transcript_at = now
         await self.emit_stt_usage_metrics()
         frame = TranscriptionFrame(
             transcript,
@@ -240,8 +222,6 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         frame.finalized = finalized
         await self.push_frame(frame)
         await self._handle_transcription_trace(transcript, True)
-        if finalized:
-            await self._clear_audio_buffer()
 
 
 STT_MODELS = {"moonshine": "Moonshine-Medium-Streaming", "whisper": "whisper-v3-turbo-FLM"}
