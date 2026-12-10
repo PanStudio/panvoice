@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover"
+    />
+    <meta name="theme-color" content="#0a0b0d" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="PanVoice" />
+    <title>PanVoice</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="/icons/icon.svg" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/icons/icon-180.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app" class="app-shell" data-call-state="idle">
+      <header class="topbar">
+        <a href="#call" class="brand" aria-label="PanVoice home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+              <path
+                d="M7.5 8.5a5 5 0 0 0 0 7M16.5 8.5a5 5 0 0 1 0 7M4.5 6a8.5 8.5 0 0 0 0 12M19.5 6a8.5 8.5 0 0 1 0 12"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+              />
+              <circle cx="12" cy="12" r="2.7" fill="var(--accent-bright)" />
+            </svg>
+          </span>
+          <span class="brand-name">PanVoice</span>
+          <span
+            id="sse-indicator"
+            class="sse-dot"
+            data-status="connecting"
+            title="Event stream connecting"
+            aria-label="Event stream status"
+          ></span>
+        </a>
+
+        <button id="push-btn" type="button" class="pill-btn" aria-live="polite">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="none" aria-hidden="true">
+            <path
+              d="M15 17H5.5a1 1 0 0 1-.8-1.6l1.3-1.7V10a6 6 0 1 1 12 0v3.7l1.3 1.7a1 1 0 0 1-.8 1.6H15Zm0 0a3 3 0 1 1-6 0"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+          <span id="push-btn-label">Alerts</span>
+        </button>
+      </header>
+
+      <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+      <main class="viewport">
+        <!-- CALL VIEW -->
+        <section id="view-call" class="view view-call" aria-label="Voice call">
+          <button
+            id="call-approval-banner"
+            type="button"
+            class="approval-banner"
+            hidden
+          >
+            <span class="approval-banner-dot" aria-hidden="true"></span>
+            <span id="call-approval-text">Approval waiting</span>
+            <span class="approval-banner-cta">Review</span>
+          </button>
+
+          <div class="call-target-bar">
+            <label for="call-target-select" class="micro-label">Line</label>
+            <div class="select-wrap">
+              <select id="call-target-select" class="target-select" aria-label="Call target">
+                <option value="">Panos · Direct (no session)</option>
+              </select>
+              <svg class="select-chevron" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M5 7.5 10 12.5 15 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </div>
+          </div>
+
+          <div id="call-notice" class="notice-banner" role="alert" hidden>
+            <span id="call-notice-text"></span>
+            <button id="call-notice-close" type="button" class="icon-close" aria-label="Dismiss notice">
+              ×
+            </button>
+          </div>
+
+          <div class="call-stage">
+            <div class="acoustic-field" aria-hidden="true">
+              <div class="acoustic-ring ring-outer"></div>
+              <div class="acoustic-ring ring-mid"></div>
+              <div class="acoustic-ring ring-inner"></div>
+            </div>
+
+            <button
+              id="hero-call-btn"
+              type="button"
+              class="hero-call-btn"
+              aria-label="Call Panos"
+            >
+              <span class="hero-call-core">
+                <span id="hero-call-icon" class="hero-call-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" width="34" height="34" fill="none">
+                    <path
+                      d="M6.6 3.8h3.1c.5 0 .9.3 1 .8l.8 3.3c.1.4 0 .9-.4 1.2l-1.8 1.5a13.2 13.2 0 0 0 4.1 4.1l1.5-1.8c.3-.4.8-.5 1.2-.4l3.3.8c.5.1.8.5.8 1v3.1c0 .9-.7 1.6-1.6 1.6C10.5 19.6 4.4 13.5 5 5.4c0-.9.7-1.6 1.6-1.6Z"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    />
+                  </svg>
+                </span>
+                <span id="hero-call-label" class="hero-call-label">Call</span>
+                <span id="hero-call-timer" class="hero-call-timer" hidden>00:00</span>
+              </span>
+            </button>
+
+            <div class="call-readout">
+              <div id="call-title" class="call-title">Panos</div>
+              <div id="call-subtitle" class="call-subtitle">Tap to open voice line</div>
+            </div>
+          </div>
+
+          <div id="call-controls" class="call-controls" hidden>
+            <button id="mute-btn" type="button" class="control-btn" aria-pressed="false">
+              <span id="mute-icon" class="control-icon" aria-hidden="true"></span>
+              <span id="mute-label">Mute</span>
+            </button>
+            <button id="hangup-btn" type="button" class="control-btn control-btn-danger">
+              <span class="control-icon" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none">
+                  <path
+                    d="M3.5 14.5c4.8-3.8 12.2-3.8 17 0l-1.8 2.8a1.2 1.2 0 0 1-1.6.4l-2.5-1.3a1.2 1.2 0 0 1-.6-1v-1.2a11.3 11.3 0 0 0-4 0v1.2c0 .4-.2.8-.6 1l-2.5 1.3a1.2 1.2 0 0 1-1.6-.4l-1.8-2.8Z"
+                    stroke="currentColor"
+                    stroke-width="1.8"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </span>
+              <span>Hang up</span>
+            </button>
+          </div>
+
+          <div class="call-meta-row">
+            <span id="wake-pill" class="meta-chip" hidden>Screen awake</span>
+            <span id="ice-pill" class="meta-chip" hidden></span>
+            <button id="call-thread-link" type="button" class="meta-link" hidden>
+              Open text thread →
+            </button>
+          </div>
+        </section>
+
+        <!-- INBOX VIEW -->
+        <section id="view-inbox" class="view view-inbox" aria-label="Inbox" hidden>
+          <div id="inbox-approvals-section" class="section" hidden>
+            <div class="section-head">
+              <h2 class="section-title">Needs decision</h2>
+              <span id="approvals-count" class="count-pill count-pill-amber">0</span>
+            </div>
+            <div id="approvals-list" class="stack"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <div class="section-head-left">
+                <h2 class="section-title">Live sessions</h2>
+                <span id="sessions-count" class="count-pill">0</span>
+              </div>
+              <button id="refresh-sessions-btn" type="button" class="ghost-btn">
+                Refresh
+              </button>
+            </div>
+            <div id="sessions-error" class="inline-error" hidden></div>
+            <div id="sessions-list" class="stack"></div>
+          </div>
+
+          <div class="section">
+            <div class="section-head">
+              <h2 class="section-title">Activity</h2>
+              <span id="feed-status" class="micro-status">Connecting…</span>
+            </div>
+            <div id="event-feed" class="feed-list"></div>
+          </div>
+        </section>
+
+        <!-- THREAD VIEW -->
+        <section id="view-thread" class="view view-thread" aria-label="Text thread" hidden>
+          <div class="thread-header">
+            <button id="thread-back-btn" type="button" class="icon-btn" aria-label="Back to inbox">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+                <path d="M15 6 9 12l6 6" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" />
+              </svg>
+            </button>
+            <div class="thread-head-info">
+              <div id="thread-title" class="thread-title">Session</div>
+              <div class="thread-sub">
+                <span id="thread-id" class="mono-dim"></span>
+                <span id="thread-phase" class="phase-pill" hidden></span>
+              </div>
+            </div>
+            <div class="thread-head-actions">
+              <button id="thread-watch-btn" type="button" class="ghost-btn">Watch</button>
+              <button id="thread-call-btn" type="button" class="accent-chip-btn">Call</button>
+            </div>
+          </div>
+
+          <div id="thread-approvals" class="thread-approvals" hidden></div>
+          <div id="thread-messages" class="thread-messages" aria-live="polite"></div>
+
+          <form id="thread-form" class="composer">
+            <div id="thread-error" class="inline-error" hidden></div>
+            <div class="composer-row">
+              <textarea
+                id="thread-input"
+                class="composer-input"
+                rows="1"
+                placeholder="Message Panos…"
+                aria-label="Message Panos"
+              ></textarea>
+              <button id="thread-send-btn" type="submit" class="send-btn" aria-label="Send message">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true">
+                  <path
+                    d="M5 12h14m0 0-5.5-5.5M19 12l-5.5 5.5"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </svg>
+              </button>
+            </div>
+          </form>
+        </section>
+      </main>
+
+      <nav id="tabbar" class="tabbar" aria-label="Primary navigation">
+        <a href="#call" id="tab-call" class="tab-item" data-tab="call">
+          <span class="tab-icon-wrap">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" aria-hidden="true">
+              <path
+                d="M6.6 3.8h3.1c.5 0 .9.3 1 .8l.8 3.3c.1.4 0 .9-.4 1.2l-1.8 1.5a13.2 13.2 0 0 0 4.1 4.1l1.5-1.8c.3-.4.8-.5 1.2-.4l3.3.8c.5.1.8.5.8 1v3.1c0 .9-.7 1.6-1.6 1.6C10.5 19.6 4.4 13.5 5 5.4c0-.9.7-1.6 1.6-1.6Z"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span id="tab-call-live" class="tab-live-dot" hidden></span>
+          </span>
+          <span class="tab-label">Call</span>
+        </a>
+
+        <a href="#inbox" id="tab-inbox" class="tab-item" data-tab="inbox">
+          <span class="tab-icon-wrap">
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" aria-hidden="true">
+              <path
+                d="M4 13V7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v6m-16 0v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4m-16 0h4.5l1.5 2h4l1.5-2H20"
+                stroke="currentColor"
+                stroke-width="1.8"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span id="tab-inbox-badge" class="tab-badge" hidden>0</span>
+          </span>
+          <span class="tab-label">Inbox</span>
+        </a>
+      </nav>
+
+      <audio id="remote-audio" autoplay playsinline></audio>
+    </div>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

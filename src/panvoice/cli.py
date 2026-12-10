@@ -81,9 +81,23 @@ def main() -> int:
     p.add_argument("session")
     p.add_argument("--host", help="ssh host the session runs on")
     p.add_argument("--role", default="pair", choices=["observer", "approver", "pair"])
+    p = sub.add_parser("serve", help="run the PanVoice daemon")
+    p.add_argument("--host", default="127.0.0.1", help="bind host")
+    p.add_argument("--port", type=int, default=8765, help="bind port")
     args = parser.parse_args()
     if args.cmd == "sessions":
         return asyncio.run(_sessions([None, *(args.host or [])]))
+    if args.cmd == "serve":
+        import uvicorn
+        from panvoice.server import create_app
+
+        uvicorn.run(
+            create_app(),
+            host=args.host,
+            port=args.port,
+            timeout_graceful_shutdown=3,
+        )
+        return 0
     return asyncio.run(_text(Target(args.session, args.host), args.role))
 
 
