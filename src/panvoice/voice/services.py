@@ -1,43 +1,35 @@
-"""Lemonade OpenAI-compatible STT and TTS services plus env configuration."""
+"""Lemonade speech-to-text services plus env configuration."""
 
-from collections.abc import AsyncGenerator
 from dataclasses import dataclass
-import asyncio
 import os
 import re
 import time
 from urllib.parse import quote, urlsplit, urlunsplit
 
-import numpy as np
 from loguru import logger
-from openai import APIError, AsyncOpenAI
 
 from pipecat.frames.frames import (
-    ErrorFrame,
     Frame,
-    StartFrame,
-    TTSAudioRawFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.openai.stt import OpenAIRealtimeSTTService
-from pipecat.services.settings import TTSSettings
-from pipecat.services.tts_service import TTSService
+from pipecat.services.openai.stt import OpenAIRealtimeSTTService, OpenAISTTService
+from pipecat.services.stt_service import STTService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import assert_given
 from websockets.protocol import State
 
+from panvoice.voice.turns import fix_vocabulary
+
 DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
-DEFAULT_STT_MODEL = "Moonshine-Medium-Streaming"
-DEFAULT_TTS_MODEL = "kokoro-v1"
-DEFAULT_TTS_VOICE = "am_michael"
 LEMONADE_STT_SAMPLE_RATE = 16000
 LEMONADE_TTS_SAMPLE_RATE = 24000
 _LEMONADE_API_KEY = "lemonade"
+_COMMIT_FLUSH = bytes(LEMONADE_STT_SAMPLE_RATE * 2 * 350 // 1000)
 
 _TOOL_TAG_PATTERNS = (
     re.compile(r"<\|call:.*?\|>", re.DOTALL),
@@ -102,17 +94,11 @@ async def sanitize_spoken_text(text: str, _text_type: str = "*") -> str:
 @dataclass(frozen=True)
 class VoiceSettings:
     lemonade_url: str = DEFAULT_LEMONADE_URL
-    stt_model: str = DEFAULT_STT_MODEL
-    tts_model: str = DEFAULT_TTS_MODEL
-    tts_voice: str = DEFAULT_TTS_VOICE
 
     @classmethod
     def from_env(cls) -> "VoiceSettings":
         return cls(
             lemonade_url=os.environ.get("PANVOICE_LEMONADE_URL") or DEFAULT_LEMONADE_URL,
-            stt_model=os.environ.get("PANVOICE_STT_MODEL") or DEFAULT_STT_MODEL,
-            tts_model=os.environ.get("PANVOICE_TTS_MODEL") or DEFAULT_TTS_MODEL,
-            tts_voice=os.environ.get("PANVOICE_TTS_VOICE") or DEFAULT_TTS_VOICE,
         )
 
 
@@ -132,7 +118,8 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             api_key=api_key,
             base_url=base_url,
             turn_detection=False,
-            ttfs_p99_latency=0.4,
+            # A safety net only: every commit ends in a finalized transcript, which ends the turn first.
+            ttfs_p99_latency=1.5,
             settings=OpenAIRealtimeSTTService.Settings(
                 model=model,
                 language=language,
@@ -169,6 +156,8 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
                     await self.push_frame(TranscriptionFinalizedFrame())
                 else:
                     self._commit_pending = True
+                    # Moonshine holds back its last ~300 ms until more audio arrives; silence flushes it.
+                    await self._send_audio(_COMMIT_FLUSH)
                     await self._commit_audio_buffer()
                 return
         await super().process_frame(frame, direction)
@@ -220,7 +209,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             await super()._handle_speech_stopped(evt)
 
     async def _handle_transcription_delta(self, evt: dict):
-        # Drop late Moonshine deltas after VAD stop so they never interrupt an in-flight LLM turn.
+        # Drop late Moonshine deltas after VAD stop so they never interrupt a turn in flight.
         if not self._server_vad_enabled and not self._vad_speaking:
             return
         await super()._handle_transcription_delta(evt)
@@ -228,13 +217,14 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
     async def _handle_transcription_completed(self, evt: dict):
         if not self._server_vad_enabled and not self._vad_speaking and not self._commit_pending:
             return
-        transcript = evt.get("transcript", "").strip()
+        transcript = fix_vocabulary(evt.get("transcript", "").strip())
         finalized = self._commit_pending
         self._commit_pending = False
         now = time.monotonic()
-        if not transcript:
-            return
-        if transcript == self._last_transcript and (now - self._last_transcript_at) < 1.5:
+        if not transcript or (transcript == self._last_transcript and now - self._last_transcript_at < 1.5):
+            if finalized:
+                # Tell the turn strategy nothing more is coming, so an empty turn closes now.
+                await self.push_frame(TranscriptionFinalizedFrame())
             return
         self._turn_transcribed = True
         self._audio_since_transcript = False
@@ -254,176 +244,26 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
             await self._clear_audio_buffer()
 
 
-_TTS_SILENCE_THRESHOLD = 200
-_TTS_PRE_ROLL_MS = 10
-_TTS_CACHE_MAX_CHARS = 24
-_TTS_CACHE_MAX_ENTRIES = 32
-_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.")
-_TTS_PHRASE_CACHE: dict[tuple[str, str, str], bytes] = {}
+STT_MODELS = {"moonshine": "Moonshine-Medium-Streaming", "whisper": "whisper-v3-turbo-FLM"}
 
 
-def trim_leading_silence(
-    data: bytes,
-    pre_roll: bytearray,
-    pre_roll_bytes: int,
-    threshold: int = _TTS_SILENCE_THRESHOLD,
-) -> tuple[bytes, bool]:
-    """Strip leading near-silent int16 PCM while preserving a short onset pre-roll."""
-    pcm = np.frombuffer(data, dtype=np.int16)
-    if pcm.size == 0:
-        return b"", False
-    if int(pcm.max()) < threshold and int(pcm.min()) > -threshold:
-        if pre_roll_bytes > 0:
-            pre_roll.extend(data)
-            if len(pre_roll) > pre_roll_bytes:
-                del pre_roll[:-pre_roll_bytes]
-        return b"", False
-    first_idx = int(np.flatnonzero(np.abs(pcm.astype(np.int32)) >= threshold)[0])
-    start_byte = first_idx * 2
-    if start_byte >= pre_roll_bytes:
-        out = data[start_byte - pre_roll_bytes :]
-    else:
-        need = pre_roll_bytes - start_byte
-        out = (bytes(pre_roll[-need:]) + data) if (need > 0 and pre_roll) else data
-    pre_roll.clear()
-    return out, True
-
-
-class LemonadeTTSService(TTSService):
-    """Streaming OpenAI-compatible HTTP TTS service for Lemonade (Kokoro and others)."""
-
-    Settings = TTSSettings
-    _settings: Settings
-
-    def __init__(
-        self,
-        *,
-        base_url: str,
-        model: str,
-        voice: str,
-        api_key: str = _LEMONADE_API_KEY,
-        sample_rate: int = LEMONADE_TTS_SAMPLE_RATE,
-        **kwargs,
-    ):
-        super().__init__(
-            sample_rate=sample_rate,
-            push_start_frame=True,
-            push_stop_frames=True,
-            settings=TTSSettings(model=model, voice=voice, language=None),
-            text_transforms=[("*", sanitize_spoken_text)],
-            **kwargs,
+def create_stt(settings: VoiceSettings) -> STTService:
+    engine = os.environ.get("PANVOICE_STT_ENGINE") or "moonshine"
+    if engine not in STT_MODELS:
+        logger.warning("Unknown PANVOICE_STT_ENGINE {!r}; using moonshine", engine)
+        engine = "moonshine"
+    model = os.environ.get("PANVOICE_STT_MODEL") or STT_MODELS[engine]
+    if engine == "whisper":
+        # Whole-utterance HTTP transcription: the most accurate, but 1 to 5 s on a shared NPU.
+        return OpenAISTTService(
+            api_key=_LEMONADE_API_KEY,
+            base_url=settings.lemonade_url,
+            settings=OpenAISTTService.Settings(model=model, language=Language.EN),
+            ttfs_p99_latency=2.0,
         )
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url)
-        self._prewarm_task: asyncio.Task[None] | None = None
-
-    def can_generate_metrics(self) -> bool:
-        return True
-
-    async def start(self, frame: StartFrame) -> None:
-        await super().start(frame)
-        model = assert_given(self._settings.model)
-        voice = assert_given(self._settings.voice)
-        missing = [p for p in _PREWARM_PHRASES if (model, voice, p) not in _TTS_PHRASE_CACHE]
-        if missing:
-            self._prewarm_task = asyncio.create_task(
-                self._prewarm_phrases(missing),
-                name="panvoice-tts-prewarm",
-            )
-
-    async def cleanup(self) -> None:
-        if self._prewarm_task is not None and not self._prewarm_task.done():
-            self._prewarm_task.cancel()
-            try:
-                await self._prewarm_task
-            except asyncio.CancelledError:
-                pass
-        self._prewarm_task = None
-        await super().cleanup()
-
-    async def _prewarm_phrases(self, phrases: list[str]) -> None:
-        # run_tts caches every short phrase it synthesizes, so draining it once fills the cache.
-        for phrase in phrases:
-            try:
-                async for _ in self.run_tts(phrase, "prewarm"):
-                    pass
-            except Exception as exc:
-                logger.debug("TTS prewarm failed for {!r}: {}", phrase, exc)
-
-    async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame, None]:
-        model = assert_given(self._settings.model)
-        voice = assert_given(self._settings.voice)
-        cache_key = (model, voice, text)
-        cached = _TTS_PHRASE_CACHE.get(cache_key)
-        if cached is not None:
-            await self.start_ttfb_metrics()
-            await self.start_tts_usage_metrics(text)
-            await self.stop_ttfb_metrics()
-            step = max(2, self.chunk_size - (self.chunk_size % 2))
-            for off in range(0, len(cached), step):
-                yield TTSAudioRawFrame(cached[off : off + step], self.sample_rate, 1, context_id=context_id)
-            return
-
-        try:
-            await self.start_ttfb_metrics()
-            async with self._client.audio.speech.with_streaming_response.create(
-                model=model,
-                voice=voice,
-                input=text,
-                response_format="pcm",
-                extra_body={"stream": True},
-            ) as response:
-                if response.status_code != 200:
-                    body = await response.text()
-                    logger.error(f"{self} TTS HTTP {response.status_code}: {body}")
-                    yield ErrorFrame(error=f"TTS HTTP {response.status_code}: {body}")
-                    return
-
-                await self.start_tts_usage_metrics(text)
-                carry = b""
-                pre_roll = bytearray()
-                pre_roll_bytes = int(self.sample_rate * _TTS_PRE_ROLL_MS / 1000) * 2
-                speech_started = False
-                should_cache = len(text) <= _TTS_CACHE_MAX_CHARS and len(_TTS_PHRASE_CACHE) < _TTS_CACHE_MAX_ENTRIES
-                captured = bytearray() if should_cache else None
-                async for chunk in response.iter_bytes(self.chunk_size):
-                    if not chunk:
-                        continue
-                    data = carry + chunk
-                    if len(data) % 2:
-                        carry = data[-1:]
-                        data = data[:-1]
-                    else:
-                        carry = b""
-                    if not data:
-                        continue
-                    if not speech_started:
-                        data, speech_started = trim_leading_silence(data, pre_roll, pre_roll_bytes)
-                        if not data:
-                            continue
-                    if captured is not None:
-                        captured.extend(data)
-                    await self.stop_ttfb_metrics()
-                    yield TTSAudioRawFrame(data, self.sample_rate, 1, context_id=context_id)
-                if captured:
-                    _TTS_PHRASE_CACHE[cache_key] = bytes(captured)
-        except APIError as exc:
-            logger.error(f"{self} TTS error: {exc}")
-            yield ErrorFrame(error=f"TTS error: {exc}")
-
-
-def create_stt(settings: VoiceSettings) -> LemonadeRealtimeSTTService:
     return LemonadeRealtimeSTTService(
         api_key=_LEMONADE_API_KEY,
         base_url=lemonade_realtime_url(settings.lemonade_url),
-        model=settings.stt_model,
+        model=model,
         language=Language.EN,
-    )
-
-
-def create_tts(settings: VoiceSettings) -> LemonadeTTSService:
-    return LemonadeTTSService(
-        api_key=_LEMONADE_API_KEY,
-        base_url=settings.lemonade_url,
-        model=settings.tts_model,
-        voice=settings.tts_voice,
     )

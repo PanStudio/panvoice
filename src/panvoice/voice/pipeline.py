@@ -2,22 +2,13 @@
 
 from loguru import logger
 
-from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
-from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
-from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMUserAggregator,
-    LLMUserAggregatorParams,
-)
+from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregator
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
-from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
-from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 from panvoice.line import Line, Manifest
@@ -27,8 +18,9 @@ from panvoice.voice.services import (
     LEMONADE_TTS_SAMPLE_RATE,
     VoiceSettings,
     create_stt,
-    create_tts,
 )
+from panvoice.voice.tts import create_tts
+from panvoice.voice.turns import user_turn_params
 
 AUDIO_IN_SAMPLE_RATE = 16000
 
@@ -53,19 +45,7 @@ async def run_call(connection: SmallWebRTCConnection, line: Line, manifest: Mani
 
         user_aggregator = LLMUserAggregator(
             LLMContext(),
-            params=LLMUserAggregatorParams(
-                vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2)),
-                user_turn_strategies=UserTurnStrategies(
-                    stop=[
-                        TurnAnalyzerUserTurnStopStrategy(
-                            turn_analyzer=LocalSmartTurnAnalyzerV3(
-                                cpu_count=2,
-                                params=SmartTurnParams(stop_secs=1.5),
-                            )
-                        )
-                    ]
-                ),
-            ),
+            params=user_turn_params(),
         )
 
         pipeline = Pipeline(

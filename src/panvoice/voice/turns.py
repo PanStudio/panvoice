@@ -1,0 +1,119 @@
+"""When the founder's turn ends: Smart Turn acoustics, a transcript that must not end mid-thought,
+and spoken code vocabulary put back into written form."""
+
+import asyncio
+import re
+import time
+
+from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
+from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.frames.frames import VADUserStoppedSpeakingFrame
+from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
+from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
+from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
+from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+# A transcript whose last word is one of these promises more words: the speaker is mid-thought.
+_MID_THOUGHT = frozenset(
+    "the them a an my our your their his her its some any every "
+    "and or but because if than "
+    "to of in on at for with from about into onto by "
+    "is are was were can could would should will "
+    "um uh er erm hmm".split()
+)
+# "can you check", "please run": a command verb right after a lead-in still owes its object.
+_LEAD_INS = frozenset("you please to and then just let's lets".split())
+_COMMAND_VERBS = frozenset(
+    "check run open show tell read fix add find make look try use update change remove delete write explain "
+    "test build install commit push pull switch".split()
+)
+
+_VOCABULARY = (
+    (re.compile(r"\b(?:get|kit|git)[\s-]+(status|diff|log|commit|push|pull|branch|checkout|stash|add|fetch|rebase|merge)\b", re.I), r"git \1"),
+    (re.compile(r"\b(?:pi|pie|py)[\s-]?(?:test|tist|dist)\b|\bpytist\b|\bpiedist\b|\bpidist\b", re.I), "pytest"),
+    (re.compile(r"\s+underscore\s+", re.I), "_"),
+    (re.compile(r"\b(\w+)(?:\s*\.\s*|\s+dot\s+)(?:python|py|pi|pie|pipe)\b|\b(\w+)\s+(?:py|pipe)\b", re.I), r"\1\2.py"),
+    (re.compile(r"\b(\w+)\s+dot\s+(js|ts|tsx|json|md|toml|yaml|sh|txt)\b", re.I), r"\1.\2"),
+)
+
+
+def ends_mid_thought(text: str) -> bool:
+    words = re.findall(r"[a-z']+", text.lower())
+    if not words:
+        return False
+    return words[-1] in _MID_THOUGHT or (len(words) > 1 and words[-1] in _COMMAND_VERBS and words[-2] in _LEAD_INS)
+
+
+def fix_vocabulary(text: str) -> str:
+    """Rewrite code words speech recognizers spell out ("calc pi", "get status") as written."""
+    for pattern, repl in _VOCABULARY:
+        text = pattern.sub(repl, text)
+    return text
+
+
+class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
+    """Smart Turn end-of-turn that waits out a transcript ending mid-thought and closes empty turns.
+
+    Smart Turn judges the audio. When it calls the turn complete but the transcript ends on a word
+    that promises more ("on the", "and", "um"), the stop waits until hold_secs after the speaker
+    went quiet; speaking again inside that window keeps the turn open. A turn whose speech the
+    recognizer finalized as empty ends at once instead of stalling for the 5 s turn timeout.
+    """
+
+    def __init__(self, *, hold_secs: float = 1.5, **kwargs):
+        super().__init__(**kwargs)
+        self._hold_secs = hold_secs
+        self._quiet_since = 0.0
+        self._hold_task: asyncio.Task | None = None
+
+    @property
+    def decision_scheduled(self) -> bool:
+        return self._hold_task is not None
+
+    async def _discard_pending_end_of_turn(self):
+        await super()._discard_pending_end_of_turn()
+        if self._hold_task is not None:
+            await self.task_manager.cancel_task(self._hold_task)
+            self._hold_task = None
+
+    async def _handle_vad_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
+        self._quiet_since = time.monotonic() - frame.stop_secs
+        await super()._handle_vad_user_stopped_speaking(frame)
+
+    async def _maybe_report_user_turn_stopped(self):
+        if self._turn_complete and self._transcript_finalized and not self._text:
+            await self.report_user_turn_stopped()
+        else:
+            await super()._maybe_report_user_turn_stopped()
+
+    async def report_user_turn_stopped(self, **kwargs):
+        if self._hold_task is not None:
+            return
+        wait = self._quiet_since + self._hold_secs - time.monotonic()
+        if wait > 0 and ends_mid_thought(self._text):
+            self._hold_task = self.task_manager.create_task(self._release(wait, kwargs), f"{self}::hold")
+            return
+        await super().report_user_turn_stopped(**kwargs)
+
+    async def _release(self, wait: float, kwargs: dict):
+        await asyncio.sleep(wait)
+        self._hold_task = None
+        await super().report_user_turn_stopped(**kwargs)
+
+
+def user_turn_params() -> LLMUserAggregatorParams:
+    """VAD, end-of-turn and empty-turn settings for the caller's side of a call."""
+    return LLMUserAggregatorParams(
+        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2)),
+        user_turn_strategies=UserTurnStrategies(
+            stop=[
+                MidThoughtHoldStopStrategy(
+                    turn_analyzer=LocalSmartTurnAnalyzerV3(cpu_count=2, params=SmartTurnParams(stop_secs=1.5))
+                )
+            ]
+        ),
+        # Speech nobody recognized ends quietly; Panos never asks the founder to repeat himself.
+        empty_user_turn=EmptyUserTurnConfig(interrupted_prompt=None),
+    )
