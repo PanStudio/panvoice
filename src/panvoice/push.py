@@ -1,6 +1,7 @@
 """VAPID key management, subscription persistence, and async Web Push delivery."""
 
 import asyncio
+from contextlib import suppress
 import json
 import logging
 import os
@@ -28,24 +29,11 @@ def _write_private_file(path: Path, data: bytes) -> None:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, "wb") as f:
             f.write(data)
-            f.flush()
         os.replace(tmp_name, path)
-        os.chmod(path, 0o600)
     except Exception:
-        try:
+        with suppress(OSError):
             os.unlink(tmp_name)
-        except OSError:
-            pass
         raise
-
-
-def _load_or_create_vapid(key_path: Path) -> Vapid:
-    if key_path.exists():
-        return Vapid.from_file(str(key_path))
-    vapid = Vapid()
-    vapid.generate_keys()
-    _write_private_file(key_path, vapid.private_pem())
-    return vapid
 
 
 class PushService:
@@ -60,26 +48,24 @@ class PushService:
         self.subject = subject or os.environ.get("PANVOICE_VAPID_SUBJECT") or DEFAULT_SUBJECT
         self.timeout_seconds = timeout_seconds
 
-        self._key_path = self.state_dir / "vapid.pem"
-        self._subs_path = self.state_dir / "subscriptions.json"
-        self._vapid = _load_or_create_vapid(self._key_path)
-        self._public_key = b64urlencode(
+        key_path = self.state_dir / "vapid.pem"
+        if key_path.exists():
+            self._vapid = Vapid.from_file(str(key_path))
+        else:
+            self._vapid = Vapid()
+            self._vapid.generate_keys()
+            _write_private_file(key_path, self._vapid.private_pem())
+
+        self.public_key: str = b64urlencode(
             self._vapid.public_key.public_bytes(
                 serialization.Encoding.X962,
                 serialization.PublicFormat.UncompressedPoint,
             )
         )
+        self._subs_path = self.state_dir / "subscriptions.json"
         self._subscriptions: dict[str, dict[str, Any]] = self._load_subscriptions()
         self._session: aiohttp.ClientSession | None = None
         self._tasks: set[asyncio.Task[None]] = set()
-
-    @property
-    def public_key(self) -> str:
-        return self._public_key
-
-    @property
-    def subscriptions(self) -> list[dict[str, Any]]:
-        return list(self._subscriptions.values())
 
     def _load_subscriptions(self) -> dict[str, dict[str, Any]]:
         if not self._subs_path.exists():
@@ -91,11 +77,11 @@ class PushService:
             return {}
         if not isinstance(raw, list):
             return {}
-        result: dict[str, dict[str, Any]] = {}
-        for item in raw:
-            if isinstance(item, dict) and isinstance(item.get("endpoint"), str):
-                result[item["endpoint"]] = item
-        return result
+        return {
+            item["endpoint"]: item
+            for item in raw
+            if isinstance(item, dict) and isinstance(item.get("endpoint"), str)
+        }
 
     def _save_subscriptions(self) -> None:
         encoded = json.dumps(list(self._subscriptions.values()), indent=2).encode("utf-8")
@@ -107,11 +93,6 @@ class PushService:
             raise ValueError("subscription must include an http(s) endpoint")
         self._subscriptions[endpoint] = dict(subscription)
         self._save_subscriptions()
-
-    def _get_session(self) -> aiohttp.ClientSession:
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession()
-        return self._session
 
     def send_background(self, payload: dict[str, Any]) -> None:
         if not self._subscriptions:
@@ -125,7 +106,9 @@ class PushService:
         if not subs:
             return
         body = json.dumps(payload)
-        session = self._get_session()
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession()
+        session = self._session
         timeout = aiohttp.ClientTimeout(total=self.timeout_seconds)
         expired: list[str] = []
 
@@ -151,13 +134,8 @@ class PushService:
 
         await asyncio.gather(*(_deliver(ep, sub) for ep, sub in subs))
 
-        if expired:
-            changed = False
-            for ep in expired:
-                if self._subscriptions.pop(ep, None) is not None:
-                    changed = True
-            if changed:
-                self._save_subscriptions()
+        if [ep for ep in expired if self._subscriptions.pop(ep, None) is not None]:
+            self._save_subscriptions()
 
     async def close(self) -> None:
         for task in list(self._tasks):

@@ -23,8 +23,7 @@
   --danger: #e2555f;
   --danger-soft: rgba(226, 85, 95, 0.15);
 
-  --font-sans: "Avenir Next", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI",
-    sans-serif;
+  --font-sans: "Avenir Next", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", sans-serif;
   --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
 
   --radius-sm: 10px;
@@ -37,16 +36,12 @@
   --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-*,
-*::before,
-*::after {
+*, *::before, *::after {
   box-sizing: border-box;
 }
 
-html,
-body {
+html, body {
   margin: 0;
-  padding: 0;
   height: 100%;
   background: var(--bg);
   color: var(--ink);
@@ -60,16 +55,10 @@ body {
 body {
   display: flex;
   justify-content: center;
-  background-image: radial-gradient(
-    ellipse 75% 45% at 50% 0%,
-    rgba(255, 121, 80, 0.06),
-    transparent 70%
-  );
+  background-image: radial-gradient(ellipse 75% 45% at 50% 0%, rgba(255, 121, 80, 0.06), transparent 70%);
 }
 
-button,
-select,
-textarea {
+button, select, textarea {
   font: inherit;
   color: inherit;
 }
@@ -85,12 +74,90 @@ button {
   display: none !important;
 }
 
+/* Shared layout, typography and shape primitives */
+.hero-call-timer, .meta-chip, .count-pill, .micro-status, .tool-badge,
+.tier-pill, .approval-meta, .session-cwd, .phase-pill, .session-meta,
+.feed-item-top, .mono-dim, .msg-meta, .msg-system, .tab-badge {
+  font-family: var(--font-mono);
+}
+
+.app-shell, .viewport, .view, .call-stage, .hero-call-core, .call-readout,
+.section, .stack, .card, .consequence-list, .empty-card, .feed-list,
+.feed-item, .thread-approvals, .thread-messages, .composer, .tab-item {
+  display: flex;
+  flex-direction: column;
+}
+
+.topbar, .approval-banner, .call-target-bar, .acoustic-field, .call-meta-row,
+.section-head, .approval-top, .approval-meta, .feed-item-top,
+.thread-header, .thread-sub {
+  display: flex;
+  align-items: center;
+}
+
+.brand, .brand-mark, .pill-btn, .control-btn, .control-icon,
+.section-head-left, .action-btn, .icon-btn, .thread-head-actions,
+.send-btn, .tab-badge {
+  display: inline-flex;
+  align-items: center;
+}
+
+.topbar, .notice-banner, .section-head, .approval-top, .session-head, .feed-item-top {
+  justify-content: space-between;
+}
+
+.brand-mark, .acoustic-field, .call-stage, .hero-call-core, .hero-call-icon,
+.control-btn, .call-meta-row, .action-btn, .icon-btn, .send-btn, .tab-item, .tab-badge {
+  justify-content: center;
+}
+
+.topbar, .approval-banner-dot, .micro-label, .phase-pill, .thread-header,
+.icon-btn, .thread-head-actions, .thread-approvals, .composer, .send-btn, .tabbar {
+  flex-shrink: 0;
+}
+
+.sse-dot, .approval-banner-dot, .acoustic-ring, .hero-call-btn,
+.hero-call-core, .icon-btn, .send-btn, .tab-live-dot {
+  border-radius: 50%;
+}
+
+.toast, .btn-deny, .btn-approve, .action-btn, .inline-error, .feed-item, .tab-item {
+  border-radius: var(--radius-sm);
+}
+
+.approval-banner, .call-target-bar, .notice-banner, .control-btn,
+.card, .empty-card, .msg, .composer-input {
+  border-radius: var(--radius-md);
+}
+
+.pill-btn, .meta-chip, .meta-link, .count-pill, .ghost-btn,
+.tier-pill, .phase-pill, .accent-chip-btn, .msg-system, .tab-badge {
+  border-radius: var(--radius-pill);
+}
+
+.view-call, .view-inbox, .thread-messages {
+  overflow-y: auto;
+}
+
+.topbar, .tabbar {
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+
+.call-controls, .approval-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+
+.control-btn:active, .btn-deny:active, .btn-approve:active, .action-btn:active {
+  transform: scale(0.97);
+}
+
+/* App shell */
 .app-shell {
   width: 100%;
   max-width: 540px;
   height: 100dvh;
-  display: flex;
-  flex-direction: column;
   position: relative;
   background: var(--bg);
   overflow: hidden;
@@ -104,47 +171,27 @@ button {
   }
 }
 
-.app-shell[data-call-state="connected"] {
-  background-image: radial-gradient(
-    circle at 50% 42%,
-    rgba(61, 214, 140, 0.11),
-    transparent 58%
-  );
+[data-call-state="connected"] {
+  background-image: radial-gradient(circle at 50% 42%, rgba(61, 214, 140, 0.11), transparent 58%);
 }
 
-.app-shell[data-call-state="connecting"] {
-  background-image: radial-gradient(
-    circle at 50% 42%,
-    rgba(239, 176, 52, 0.1),
-    transparent 56%
-  );
+[data-call-state="connecting"] {
+  background-image: radial-gradient(circle at 50% 42%, rgba(239, 176, 52, 0.1), transparent 56%);
 }
 
-.app-shell[data-call-state="idle"] {
-  background-image: radial-gradient(
-    circle at 50% 44%,
-    rgba(229, 89, 52, 0.085),
-    transparent 56%
-  );
+[data-call-state="idle"] {
+  background-image: radial-gradient(circle at 50% 44%, rgba(229, 89, 52, 0.085), transparent 56%);
 }
 
 /* Top bar */
 .topbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   padding: calc(12px + var(--safe-top)) 18px 12px;
   border-bottom: 1px solid var(--border);
   background: rgba(10, 11, 13, 0.84);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   z-index: 10;
-  flex-shrink: 0;
 }
 
 .brand {
-  display: inline-flex;
-  align-items: center;
   gap: 9px;
   text-decoration: none;
   color: var(--ink);
@@ -156,10 +203,6 @@ button {
   border-radius: 9px;
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink);
 }
 
 .brand-name {
@@ -171,7 +214,6 @@ button {
 .sse-dot {
   width: 7px;
   height: 7px;
-  border-radius: 50%;
   background: var(--ink-dim);
   transition: background 0.3s ease, box-shadow 0.3s ease;
 }
@@ -189,30 +231,24 @@ button {
   background: var(--danger);
 }
 
+.pill-btn, .ghost-btn {
+  background: var(--surface-1);
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
 .pill-btn {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
   min-height: 34px;
   padding: 0 12px;
-  border-radius: var(--radius-pill);
   border: 1px solid var(--border-strong);
-  background: var(--surface-1);
-  color: var(--ink-muted);
   font-size: 0.8rem;
-  font-weight: 500;
   transition: border-color 0.2s ease, color 0.2s ease, background 0.2s ease;
 }
 
 .pill-btn:hover {
   border-color: rgba(242, 239, 233, 0.28);
   color: var(--ink);
-}
-
-.pill-btn[data-state="enabled"] {
-  border-color: rgba(61, 214, 140, 0.35);
-  color: var(--live);
-  background: rgba(61, 214, 140, 0.08);
 }
 
 .pill-btn[data-state="denied"] {
@@ -227,10 +263,8 @@ button {
   left: 16px;
   right: 16px;
   padding: 11px 14px;
-  border-radius: var(--radius-sm);
   background: var(--surface-3);
   border: 1px solid var(--border-strong);
-  color: var(--ink);
   font-size: 0.86rem;
   line-height: 1.35;
   z-index: 30;
@@ -249,50 +283,32 @@ button {
 }
 
 @keyframes fadeSlide {
-  from {
-    opacity: 0;
-    transform: translateY(-6px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
+  from { opacity: 0; transform: translateY(-6px); }
+  to { opacity: 1; transform: translateY(0); }
 }
 
 /* Viewport & Views */
-.viewport {
+.viewport, .view {
   flex: 1;
   min-height: 0;
-  position: relative;
-  display: flex;
-  flex-direction: column;
 }
 
-.view {
-  flex: 1;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
+.viewport {
+  position: relative;
 }
 
 /* CALL VIEW */
 .view-call {
   padding: 14px 20px 20px;
   gap: 14px;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
 }
 
 .approval-banner {
-  display: flex;
-  align-items: center;
   gap: 10px;
   width: 100%;
   padding: 11px 14px;
-  border-radius: var(--radius-md);
   background: var(--amber-soft);
   border: 1px solid rgba(239, 176, 52, 0.34);
-  color: var(--ink);
   font-size: 0.88rem;
   text-align: left;
 }
@@ -300,9 +316,7 @@ button {
 .approval-banner-dot {
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   background: var(--amber);
-  flex-shrink: 0;
   box-shadow: 0 0 10px rgba(239, 176, 52, 0.7);
 }
 
@@ -314,11 +328,8 @@ button {
 }
 
 .call-target-bar {
-  display: flex;
-  align-items: center;
   gap: 10px;
   padding: 6px 12px;
-  border-radius: var(--radius-md);
   background: var(--surface-1);
   border: 1px solid var(--border);
 }
@@ -329,7 +340,6 @@ button {
   text-transform: uppercase;
   letter-spacing: 0.12em;
   color: var(--ink-dim);
-  flex-shrink: 0;
 }
 
 .select-wrap {
@@ -347,7 +357,6 @@ button {
   padding: 7px 26px 7px 2px;
   font-size: 0.9rem;
   font-weight: 500;
-  color: var(--ink);
   text-overflow: ellipsis;
   outline: none;
 }
@@ -374,15 +383,12 @@ button {
 .notice-banner {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
   gap: 12px;
   padding: 12px 14px;
-  border-radius: var(--radius-md);
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
   font-size: 0.88rem;
   line-height: 1.4;
-  color: var(--ink);
 }
 
 .notice-banner[data-kind="warn"] {
@@ -405,17 +411,13 @@ button {
 .call-stage {
   flex: 1;
   min-height: 290px;
-  display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
   position: relative;
   gap: 24px;
   border-radius: var(--radius-lg);
   background-image: radial-gradient(rgba(242, 239, 233, 0.055) 1px, transparent 1px);
   background-size: 16px 16px;
   background-position: center;
-  -webkit-mask-image: none;
 }
 
 .acoustic-field {
@@ -426,14 +428,10 @@ button {
   width: 300px;
   height: 300px;
   pointer-events: none;
-  display: flex;
-  align-items: center;
-  justify-content: center;
 }
 
 .acoustic-ring {
   position: absolute;
-  border-radius: 50%;
   border: 1px solid rgba(242, 239, 233, 0.08);
   transition: border-color 0.4s ease, transform 0.08s linear;
 }
@@ -458,34 +456,27 @@ button {
   transform: scale(calc(1 + var(--audio-level) * 0.28));
 }
 
-.app-shell[data-call-state="connected"] .ring-inner {
+[data-call-state="connected"] .ring-inner {
   border-color: rgba(61, 214, 140, 0.34);
 }
 
-.app-shell[data-call-state="connected"] .ring-mid {
+[data-call-state="connected"] .ring-mid {
   border-color: rgba(61, 214, 140, 0.18);
 }
 
-.app-shell[data-call-state="connecting"] .ring-inner,
-.app-shell[data-call-state="connecting"] .ring-mid {
+[data-call-state="connecting"] .ring-inner,
+[data-call-state="connecting"] .ring-mid {
   border-color: rgba(239, 176, 52, 0.28);
   animation: pulseRing 1.7s ease-in-out infinite;
 }
 
-.app-shell[data-call-state="connecting"] .ring-mid {
+[data-call-state="connecting"] .ring-mid {
   animation-delay: 0.35s;
 }
 
 @keyframes pulseRing {
-  0%,
-  100% {
-    transform: scale(0.96);
-    opacity: 0.4;
-  }
-  50% {
-    transform: scale(1.06);
-    opacity: 1;
-  }
+  0%, 100% { transform: scale(0.96); opacity: 0.4; }
+  50% { transform: scale(1.06); opacity: 1; }
 }
 
 .hero-call-btn {
@@ -493,13 +484,10 @@ button {
   z-index: 2;
   width: 176px;
   height: 176px;
-  border-radius: 50%;
   padding: 10px;
   background: linear-gradient(155deg, rgba(255, 255, 255, 0.12), rgba(255, 255, 255, 0.02));
   border: 1px solid var(--border-strong);
-  box-shadow:
-    0 24px 56px rgba(0, 0, 0, 0.65),
-    0 0 54px var(--accent-glow);
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.65), 0 0 54px var(--accent-glow);
   transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.4s ease;
 }
 
@@ -510,35 +498,27 @@ button {
 .hero-call-core {
   width: 100%;
   height: 100%;
-  border-radius: 50%;
   background: radial-gradient(circle at 35% 28%, var(--accent-bright), var(--accent) 72%);
   color: #100c0a;
-  display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 6px;
   box-shadow: inset 0 2px 3px rgba(255, 255, 255, 0.25);
   transition: background 0.35s ease, color 0.35s ease;
 }
 
-.app-shell[data-call-state="connecting"] .hero-call-btn {
-  box-shadow:
-    0 20px 50px rgba(0, 0, 0, 0.65),
-    0 0 48px rgba(239, 176, 52, 0.28);
+[data-call-state="connecting"] .hero-call-btn {
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65), 0 0 48px rgba(239, 176, 52, 0.28);
 }
 
-.app-shell[data-call-state="connecting"] .hero-call-core {
+[data-call-state="connecting"] .hero-call-core {
   background: radial-gradient(circle at 35% 28%, #f8c65b, #d28a1d 78%);
 }
 
-.app-shell[data-call-state="connected"] .hero-call-btn {
-  box-shadow:
-    0 20px 52px rgba(0, 0, 0, 0.65),
-    0 0 58px var(--live-glow);
+[data-call-state="connected"] .hero-call-btn {
+  box-shadow: 0 20px 52px rgba(0, 0, 0, 0.65), 0 0 58px var(--live-glow);
 }
 
-.app-shell[data-call-state="connected"] .hero-call-core {
+[data-call-state="connected"] .hero-call-core {
   background: radial-gradient(circle at 35% 28%, #5ce8a4, #26ab6b 78%);
   color: #07140e;
 }
@@ -546,7 +526,6 @@ button {
 .hero-call-icon {
   display: flex;
   align-items: center;
-  justify-content: center;
 }
 
 .hero-call-label {
@@ -556,7 +535,6 @@ button {
 }
 
 .hero-call-timer {
-  font-family: var(--font-mono);
   font-size: 0.92rem;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -567,8 +545,6 @@ button {
   position: relative;
   z-index: 2;
   text-align: center;
-  display: flex;
-  flex-direction: column;
   gap: 4px;
 }
 
@@ -576,7 +552,6 @@ button {
   font-size: 1.2rem;
   font-weight: 600;
   letter-spacing: -0.02em;
-  color: var(--ink);
 }
 
 .call-subtitle {
@@ -585,29 +560,18 @@ button {
 }
 
 .call-controls {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
   gap: 12px;
 }
 
 .control-btn {
   min-height: 52px;
   padding: 0 18px;
-  border-radius: var(--radius-md);
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  color: var(--ink);
   font-size: 0.95rem;
   font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   gap: 9px;
   transition: background 0.18s ease, border-color 0.18s ease, transform 0.12s ease;
-}
-
-.control-btn:active {
-  transform: scale(0.97);
 }
 
 .control-btn[aria-pressed="true"] {
@@ -622,25 +586,15 @@ button {
   color: #ff8c94;
 }
 
-.control-icon {
-  display: inline-flex;
-  align-items: center;
-}
-
 .call-meta-row {
-  display: flex;
-  align-items: center;
-  justify-content: center;
   flex-wrap: wrap;
   gap: 8px;
   min-height: 28px;
 }
 
 .meta-chip {
-  font-family: var(--font-mono);
   font-size: 0.72rem;
   padding: 4px 9px;
-  border-radius: var(--radius-pill);
   background: var(--surface-1);
   border: 1px solid var(--border);
   color: var(--ink-muted);
@@ -651,7 +605,6 @@ button {
   font-weight: 500;
   color: var(--ink-muted);
   padding: 4px 10px;
-  border-radius: var(--radius-pill);
 }
 
 .meta-link:hover {
@@ -661,29 +614,20 @@ button {
 
 /* INBOX VIEW */
 .view-inbox {
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 16px 16px 28px;
   gap: 24px;
 }
 
-.section {
-  display: flex;
-  flex-direction: column;
+.section, .stack {
   gap: 10px;
 }
 
 .section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 10px;
   padding: 0 2px;
 }
 
 .section-head-left {
-  display: inline-flex;
-  align-items: center;
   gap: 8px;
 }
 
@@ -697,10 +641,8 @@ button {
 }
 
 .count-pill {
-  font-family: var(--font-mono);
   font-size: 0.72rem;
   padding: 2px 7px;
-  border-radius: var(--radius-pill);
   background: var(--surface-2);
   color: var(--ink-muted);
 }
@@ -711,7 +653,6 @@ button {
 }
 
 .micro-status {
-  font-family: var(--font-mono);
   font-size: 0.72rem;
   color: var(--ink-dim);
 }
@@ -719,12 +660,8 @@ button {
 .ghost-btn {
   min-height: 32px;
   padding: 0 11px;
-  border-radius: var(--radius-pill);
   border: 1px solid var(--border);
-  background: var(--surface-1);
-  color: var(--ink-muted);
   font-size: 0.78rem;
-  font-weight: 500;
 }
 
 .ghost-btn:hover {
@@ -738,19 +675,10 @@ button {
   background: rgba(61, 214, 140, 0.08);
 }
 
-.stack {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-
 .card {
-  border-radius: var(--radius-md);
   background: var(--surface-1);
   border: 1px solid var(--border);
   padding: 14px;
-  display: flex;
-  flex-direction: column;
   gap: 11px;
 }
 
@@ -761,34 +689,27 @@ button {
 }
 
 .approval-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
 }
 
 .tool-badge {
-  font-family: var(--font-mono);
   font-size: 0.82rem;
   font-weight: 600;
-  color: var(--ink);
   background: var(--surface-3);
   padding: 3px 8px;
   border-radius: 7px;
 }
 
-.tier-pill {
-  font-family: var(--font-mono);
+.tier-pill, .phase-pill {
   font-size: 0.7rem;
   padding: 3px 8px;
-  border-radius: var(--radius-pill);
   border: 1px solid var(--border);
 }
 
-.tier-pill-voice {
-  color: var(--live);
+.pill-btn[data-state="enabled"], .tier-pill-voice {
   border-color: rgba(61, 214, 140, 0.35);
+  color: var(--live);
   background: rgba(61, 214, 140, 0.08);
 }
 
@@ -802,49 +723,34 @@ button {
   margin: 0;
   font-size: 0.94rem;
   line-height: 1.42;
-  color: var(--ink);
   word-break: break-word;
 }
 
 .consequence-list {
   margin: 0;
   padding-left: 18px;
-  display: flex;
-  flex-direction: column;
   gap: 3px;
   font-size: 0.82rem;
   color: var(--ink-muted);
 }
 
 .approval-meta {
-  display: flex;
-  align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  font-family: var(--font-mono);
   font-size: 0.73rem;
   color: var(--ink-dim);
 }
 
 .approval-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
   gap: 10px;
   margin-top: 2px;
 }
 
-.btn-deny,
-.btn-approve {
+.btn-deny, .btn-approve {
   min-height: 44px;
-  border-radius: var(--radius-sm);
   font-size: 0.9rem;
   font-weight: 600;
   transition: transform 0.12s ease, opacity 0.15s ease;
-}
-
-.btn-deny:active,
-.btn-approve:active {
-  transform: scale(0.97);
 }
 
 .btn-deny {
@@ -859,8 +765,7 @@ button {
   color: #6df0b0;
 }
 
-.btn-deny:disabled,
-.btn-approve:disabled {
+.btn-deny:disabled, .btn-approve:disabled {
   opacity: 0.5;
   cursor: default;
 }
@@ -869,7 +774,6 @@ button {
 .session-head {
   display: flex;
   align-items: flex-start;
-  justify-content: space-between;
   gap: 10px;
 }
 
@@ -877,12 +781,10 @@ button {
   font-size: 0.97rem;
   font-weight: 600;
   letter-spacing: -0.01em;
-  color: var(--ink);
   line-height: 1.3;
 }
 
 .session-cwd {
-  font-family: var(--font-mono);
   font-size: 0.74rem;
   color: var(--ink-dim);
   margin-top: 3px;
@@ -892,14 +794,8 @@ button {
 }
 
 .phase-pill {
-  font-family: var(--font-mono);
-  font-size: 0.7rem;
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
   background: var(--surface-2);
-  border: 1px solid var(--border);
   color: var(--ink-muted);
-  flex-shrink: 0;
 }
 
 .phase-pill[data-phase="streaming"],
@@ -918,7 +814,6 @@ button {
   display: flex;
   flex-wrap: wrap;
   gap: 6px 10px;
-  font-family: var(--font-mono);
   font-size: 0.73rem;
   color: var(--ink-muted);
 }
@@ -931,20 +826,11 @@ button {
 
 .action-btn {
   min-height: 40px;
-  border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface-2);
-  color: var(--ink);
   font-size: 0.84rem;
   font-weight: 500;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
   gap: 6px;
-}
-
-.action-btn:active {
-  transform: scale(0.97);
 }
 
 .action-btn-watching {
@@ -961,21 +847,17 @@ button {
 
 .empty-card {
   padding: 20px 16px;
-  border-radius: var(--radius-md);
   border: 1px dashed var(--border-strong);
   color: var(--ink-muted);
   font-size: 0.88rem;
   line-height: 1.45;
   text-align: center;
-  display: flex;
-  flex-direction: column;
   align-items: center;
   gap: 10px;
 }
 
 .inline-error {
   padding: 9px 12px;
-  border-radius: var(--radius-sm);
   background: var(--danger-soft);
   border: 1px solid rgba(226, 85, 95, 0.35);
   color: #ffa2a9;
@@ -985,8 +867,6 @@ button {
 
 /* Feed */
 .feed-list {
-  display: flex;
-  flex-direction: column;
   gap: 6px;
 }
 
@@ -994,11 +874,8 @@ button {
   width: 100%;
   text-align: left;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
   background: var(--surface-1);
   border: 1px solid var(--border);
-  display: flex;
-  flex-direction: column;
   gap: 4px;
 }
 
@@ -1007,11 +884,7 @@ button {
 }
 
 .feed-item-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  font-family: var(--font-mono);
   font-size: 0.71rem;
   color: var(--ink-dim);
 }
@@ -1036,7 +909,6 @@ button {
 
 .feed-text {
   font-size: 0.86rem;
-  color: var(--ink);
   line-height: 1.38;
   display: -webkit-box;
   -webkit-line-clamp: 3;
@@ -1051,26 +923,17 @@ button {
 }
 
 .thread-header {
-  display: flex;
-  align-items: center;
   gap: 10px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--border);
   background: var(--surface-1);
-  flex-shrink: 0;
 }
 
 .icon-btn {
   width: 38px;
   height: 38px;
-  border-radius: 50%;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--ink);
   background: var(--surface-2);
   border: 1px solid var(--border);
-  flex-shrink: 0;
 }
 
 .thread-head-info {
@@ -1087,29 +950,22 @@ button {
 }
 
 .thread-sub {
-  display: flex;
-  align-items: center;
   gap: 7px;
   margin-top: 2px;
 }
 
 .mono-dim {
-  font-family: var(--font-mono);
   font-size: 0.72rem;
   color: var(--ink-dim);
 }
 
 .thread-head-actions {
-  display: inline-flex;
-  align-items: center;
   gap: 6px;
-  flex-shrink: 0;
 }
 
 .accent-chip-btn {
   min-height: 32px;
   padding: 0 12px;
-  border-radius: var(--radius-pill);
   background: rgba(229, 89, 52, 0.16);
   border: 1px solid rgba(229, 89, 52, 0.48);
   color: #ff9c7d;
@@ -1119,27 +975,19 @@ button {
 
 .thread-approvals {
   padding: 10px 14px 0;
-  display: flex;
-  flex-direction: column;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .thread-messages {
   flex: 1;
   min-height: 0;
-  overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: 16px 14px;
-  display: flex;
-  flex-direction: column;
   gap: 10px;
 }
 
 .msg {
   max-width: 88%;
   padding: 11px 14px;
-  border-radius: var(--radius-md);
   font-size: 0.93rem;
   line-height: 1.46;
   word-break: break-word;
@@ -1154,7 +1002,6 @@ button {
   align-self: flex-start;
   background: var(--surface-2);
   border: 1px solid var(--border);
-  color: var(--ink);
   border-bottom-left-radius: 5px;
 }
 
@@ -1172,25 +1019,21 @@ button {
   align-self: flex-end;
   background: rgba(229, 89, 52, 0.16);
   border: 1px solid rgba(229, 89, 52, 0.34);
-  color: var(--ink);
   border-bottom-right-radius: 5px;
 }
 
 .msg-meta {
   display: block;
   margin-top: 5px;
-  font-family: var(--font-mono);
   font-size: 0.68rem;
   color: var(--ink-dim);
 }
 
 .msg-system {
   align-self: center;
-  font-family: var(--font-mono);
   font-size: 0.74rem;
   color: var(--ink-dim);
   padding: 4px 10px;
-  border-radius: var(--radius-pill);
   background: var(--surface-1);
   border: 1px solid var(--border);
 }
@@ -1199,10 +1042,7 @@ button {
   padding: 10px 14px calc(12px + var(--safe-bottom));
   border-top: 1px solid var(--border);
   background: var(--surface-1);
-  display: flex;
-  flex-direction: column;
   gap: 8px;
-  flex-shrink: 0;
 }
 
 .composer-row {
@@ -1216,10 +1056,8 @@ button {
   min-height: 44px;
   max-height: 120px;
   padding: 11px 14px;
-  border-radius: var(--radius-md);
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
-  color: var(--ink);
   font-size: 0.95rem;
   line-height: 1.35;
   resize: none;
@@ -1233,13 +1071,8 @@ button {
 .send-btn {
   width: 44px;
   height: 44px;
-  border-radius: 50%;
   background: var(--accent);
   color: #100c0a;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
   transition: transform 0.12s ease, opacity 0.15s ease;
 }
 
@@ -1258,19 +1091,12 @@ button {
   grid-template-columns: 1fr 1fr;
   border-top: 1px solid var(--border);
   background: rgba(10, 11, 13, 0.92);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   padding: 6px 12px calc(8px + var(--safe-bottom));
-  flex-shrink: 0;
 }
 
 .tab-item {
   min-height: 48px;
-  border-radius: var(--radius-sm);
-  display: flex;
-  flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 3px;
   text-decoration: none;
   color: var(--ink-dim);
@@ -1283,7 +1109,7 @@ button {
   color: var(--ink);
 }
 
-.tab-item[data-tab="call"][aria-current="page"] {
+[data-tab="call"][aria-current="page"] {
   color: var(--accent-bright);
 }
 
@@ -1298,7 +1124,6 @@ button {
   right: -4px;
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   background: var(--live);
   box-shadow: 0 0 8px var(--live);
 }
@@ -1310,13 +1135,8 @@ button {
   min-width: 17px;
   height: 17px;
   padding: 0 5px;
-  border-radius: var(--radius-pill);
   background: var(--amber);
   color: #141008;
-  font-family: var(--font-mono);
   font-size: 0.68rem;
   font-weight: 700;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
 }
