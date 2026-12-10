@@ -7,7 +7,13 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 authors = [{ name = "Anthony Kougkas" }]
-dependencies = []
+dependencies = [
+    "fastapi>=0.115",
+    "httpx>=0.28",
+    "pipecat-ai[local-smart-turn,openai,silero,webrtc]>=1.18,<2",
+    "pywebpush>=2",
+    "uvicorn[standard]>=0.32",
+]
 
 [project.scripts]
 panvoice = "panvoice.cli:main"
