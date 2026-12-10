@@ -163,7 +163,8 @@ async def test_identity_rules_and_dev_bypass(monkeypatch, tmp_path, caplog):
             speak = ("/api/sessions/acp-x/speak", {"text": "hi"})
             async with httpx.AsyncClient(transport=loopback, base_url="http://127.0.0.1") as client:
                 assert (await client.post(speak[0], json=speak[1], headers=bearer)).status_code == 404  # past identity
-                assert (await client.post(speak[0], json=speak[1], headers={"Authorization": "Bearer nope"})).status_code == 403
+                for wrong in (b"Bearer nope", "Bearer \xe9".encode("latin-1")):
+                    assert (await client.post(speak[0], json=speak[1], headers={"Authorization": wrong})).status_code == 403
                 assert (await client.get("/api/push/key", headers=bearer)).status_code == 403
                 assert (await client.post("/api/approvals/r1", json={"allow": True}, headers=bearer)).status_code == 403
                 mallory = {**bearer, "Tailscale-User-Login": "mallory@example.com"}

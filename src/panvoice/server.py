@@ -11,7 +11,7 @@ import secrets
 import socket
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,12 +22,11 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
-    IceCandidate,
     SmallWebRTCPatchRequest,
     SmallWebRTCRequest,
     SmallWebRTCRequestHandler,
 )
-from pydantic import AliasChoices, BaseModel, Field
+from pydantic import BaseModel, Field
 
 from panvoice import acp
 from panvoice.line import (
@@ -72,13 +71,6 @@ def _dev_loopback_enabled() -> bool:
 
 def _pancode_bin() -> str:
     return os.environ.get("PANVOICE_PANCODE") or "pancode"
-
-
-def _rewatch_interval_secs() -> float:
-    try:
-        return max(0.05, float(os.environ.get("PANVOICE_REWATCH_SECS", "5.0")))
-    except ValueError:
-        return 5.0
 
 
 def _make_line(session: str, host: str | None, pancode: str) -> Line:
@@ -147,7 +139,7 @@ class IdentityMiddleware:
             and loopback
             and scope["method"] == "POST"
             and _SPEAK_PATH.fullmatch(scope["path"])
-            and hmac.compare_digest(headers.get(b"authorization", ""), f"Bearer {self._token}")
+            and hmac.compare_digest(headers.get(b"authorization", "").encode("latin-1"), f"Bearer {self._token}".encode())
         ):
             await self.app(scope, receive, send)
             return
@@ -227,15 +219,9 @@ class _WatchedEntry:
 class WatchHub:
     """Single registry of watched Lines keyed by (host, session) with persistence, SSE, and Push."""
 
-    def __init__(
-        self,
-        push: PushService,
-        pancode_factory: Callable[[], str] = _pancode_bin,
-        rewatch_interval: float | None = None,
-    ) -> None:
+    def __init__(self, push: PushService) -> None:
         self._push = push
-        self._pancode_factory = pancode_factory
-        self._rewatch_interval = rewatch_interval if rewatch_interval is not None else _rewatch_interval_secs()
+        self._rewatch_interval = float(os.environ.get("PANVOICE_REWATCH_SECS", "5"))
         self._watched_path = self._push.state_dir / "watched.json"
         self._watched: dict[tuple[str | None, str], float] = self._load_watched()
         # Pages handed to Web Push, by pageId, until they expire: a replayed page is acked, never pushed twice.
@@ -337,11 +323,8 @@ class WatchHub:
         for key, watched_at in self._watched.items():
             entry = self._entries.get(key)
             result[key] = {
-                "watched": True,
                 "callable": entry is not None,
                 "watched_at": watched_at,
-                "role": entry.line.role if entry is not None else None,
-                "commands": sorted(entry.manifest.commands) if entry is not None else [],
                 "close_reason": None if entry is not None else self._close_reasons.get(key),
             }
         return result
@@ -369,7 +352,7 @@ class WatchHub:
                 by_host.setdefault(host, []).append(key)
 
         if by_host:
-            pancode = self._pancode_factory()
+            pancode = _pancode_bin()
             hosts = list(by_host)
             results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
             for host, result in zip(hosts, results):
@@ -390,7 +373,7 @@ class WatchHub:
             return
         self._rewatching.add(key)
         host, session = key
-        line = _make_line(session, host, self._pancode_factory())
+        line = _make_line(session, host, _pancode_bin())
         try:
             manifest = await line.open()
         except (LineError, OSError) as exc:
@@ -421,7 +404,7 @@ class WatchHub:
                 self._save_watched()
                 return existing
 
-            line = _make_line(session, norm_host, self._pancode_factory())
+            line = _make_line(session, norm_host, _pancode_bin())
             try:
                 manifest = await line.open()
             except Exception:
@@ -487,8 +470,6 @@ class WatchHub:
                     self._close_reasons[entry.key] = event.reason
 
                 self._broadcast(payload)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.exception("Event pump failed for watched session %s", entry.key)
         finally:
@@ -589,21 +570,8 @@ class OfferRequest(BaseModel):
     sdp: str
     type: str
     pc_id: str | None = None
-    restart_pc: bool | None = None
-    session: str | None = None
+    session: str = Field(min_length=1)
     host: str | None = None
-    request_data: Any | None = Field(default=None, validation_alias=AliasChoices("request_data", "requestData"))
-
-
-class IceCandidateIn(BaseModel):
-    candidate: str
-    sdp_mid: str | None = Field(default=None, validation_alias=AliasChoices("sdp_mid", "sdpMid"))
-    sdp_mline_index: int | None = Field(default=None, validation_alias=AliasChoices("sdp_mline_index", "sdpMLineIndex"))
-
-
-class OfferPatchRequest(BaseModel):
-    pc_id: str
-    candidates: list[IceCandidateIn]
 
 
 class WatchRequest(BaseModel):
@@ -626,12 +594,6 @@ class QuestionAnswerIn(BaseModel):
 
 class QuestionReplyRequest(BaseModel):
     answers: list[QuestionAnswerIn]
-
-
-def _load_run_call():
-    from panvoice.voice import run_call
-
-    return run_call
 
 
 async def _detail_action(coro: Awaitable[str]) -> dict[str, str]:
@@ -676,23 +638,12 @@ def create_app() -> FastAPI:
     app.include_router(acp.router)
     app.state.push = push
     app.state.hub = hub
-    app.state.webrtc = webrtc_handler
 
     @app.post("/api/offer")
     async def offer(body: OfferRequest) -> dict[str, str]:
-        session, host = body.session, body.host
-        if session is None and isinstance(body.request_data, dict):
-            session = body.request_data.get("session")
-            host = host if host is not None else body.request_data.get("host")
-        if not isinstance(session, str) or not session.strip():
-            raise HTTPException(status_code=422, detail="session is required for a call")
-        target_session = session.strip()
+        from panvoice.voice import run_call  # imported here so the daemon's other routes load without the voice stack
 
-        try:
-            run_call = _load_run_call()
-        except ImportError as exc:
-            raise HTTPException(status_code=503, detail=f"voice engine unavailable: {exc}") from exc
-
+        target_session, host = body.session.strip(), body.host
         # Open the line before answering, so a session that cannot take the call fails here with its reason
         # instead of connecting the phone to a call with no one on it.
         line = _make_line(target_session, _normalize_host(host), _pancode_bin())
@@ -714,8 +665,6 @@ def create_app() -> FastAPI:
                 try:
                     # A page this session sent is the call's first line, as a tap on its push expects.
                     await run_call(connection, line, manifest, hub.unheard_pages(target_session, key[0]), hub.heard)
-                except asyncio.CancelledError:
-                    raise
                 except Exception:
                     logger.exception("Voice call failed for pc_id=%s", connection.pc_id)
                 finally:
@@ -727,10 +676,7 @@ def create_app() -> FastAPI:
             call_tasks.add(task)
             task.add_done_callback(call_tasks.discard)
 
-        req = SmallWebRTCRequest(
-            sdp=body.sdp, type=body.type, pc_id=body.pc_id,
-            restart_pc=body.restart_pc, request_data=body.request_data,
-        )
+        req = SmallWebRTCRequest(sdp=body.sdp, type=body.type, pc_id=body.pc_id)
         try:
             answer = await webrtc_handler.handle_web_request(req, on_connection)
         except ValueError as exc:
@@ -744,16 +690,9 @@ def create_app() -> FastAPI:
         return answer
 
     @app.patch("/api/offer")
-    async def offer_patch(body: OfferPatchRequest) -> dict[str, str]:
-        patch = SmallWebRTCPatchRequest(
-            pc_id=body.pc_id,
-            candidates=[
-                IceCandidate(candidate=c.candidate, sdp_mid=c.sdp_mid or "", sdp_mline_index=c.sdp_mline_index or 0)
-                for c in body.candidates
-            ],
-        )
+    async def offer_patch(body: SmallWebRTCPatchRequest) -> dict[str, str]:
         try:
-            await webrtc_handler.handle_patch_request(patch)
+            await webrtc_handler.handle_patch_request(body)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "success"}
@@ -791,8 +730,8 @@ def create_app() -> FastAPI:
             info = watched_map.get(key)
             live.append(
                 {
-                    "id": item["session_id"], "ssh_host": None, "host": _LOCAL_HOSTNAME,
-                    "state": "live", "surface": item["agent"], "model": item["agent"],
+                    "id": item["session_id"], "ssh_host": None, "host": _LOCAL_HOSTNAME, "name": item["title"],
+                    "state": "live", "surface": item["agent"], "model": acp.ADAPTERS[item["agent"]].name,
                     "cwd": item["cwd"], "phase": item["phase"], "watched": info is not None,
                     "callable": True, "watched_at": info["watched_at"] if info is not None else None,
                     "close_reason": None,

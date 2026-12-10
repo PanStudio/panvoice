@@ -15,11 +15,11 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+from panvoice import __version__
 from panvoice.line import (
     SPEAK_INSTRUCTION,
     Answer,
@@ -37,7 +37,7 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine, list_sessions
-from panvoice.push import default_state_dir
+from panvoice.push import default_state_dir, write_private_file
 
 _DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 _SPEAK_TOOL = {
@@ -87,28 +87,12 @@ def _render_env(existing: str, updates: dict[str, str]) -> str:
     return "\n".join([*out, *(f"{k}={v}" for k, v in updates.items() if k not in seen)]) + "\n"
 
 
-def _write_file(path: Path, text: str, mode: int, dir_mode: int | None = None) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if dir_mode is not None:
-        os.chmod(path.parent, dir_mode)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(text)
-        os.replace(tmp, path)
-    except Exception:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-
-
 def _preflight() -> None:
     print("Preflight:")
     for name, fix in (
         ("pancode", "install PanCode and add it to PATH"),
-        ("claude-agent-acp", "npm install -g @zed-industries/claude-agent-acp"),
-        ("codex-acp", "npm install -g @zed-industries/codex-acp"),
-        ("opencode", "optional; install opencode for OpenCode ACP sessions"),
+        ("claude-agent-acp", "npm install -g @agentclientprotocol/claude-agent-acp"),
+        ("codex-acp", "npm install -g @agentclientprotocol/codex-acp"),
     ):
         found = shutil.which(name)
         print(f"  {name}: ok ({found})" if found else f"  {name}: missing ({fix})")
@@ -145,7 +129,7 @@ def _install(args: argparse.Namespace) -> int:
     exe = os.path.abspath(sys.argv[0])  # the console script that is running, from a uv tool or a checkout venv
     env_text = _render_env(env_path.read_text(encoding="utf-8") if env_path.exists() else "", {"PANVOICE_ALLOW": login, "PATH": os.environ.get("PATH", "")})
     unit_text = (
-        f"[Unit]\nDescription=PanVoice daemon\nAfter=network-online.target\n\n"
+        f"[Unit]\nDescription=PanVoice daemon\n\n"
         f"[Service]\nType=simple\nEnvironmentFile={env_path}\nExecStart={exe} serve --port {args.port}\n"
         f"Restart=on-failure\nRestartSec=2\nKillMode=control-group\nUMask=0077\n\n"
         f"[Install]\nWantedBy=default.target\n"
@@ -160,8 +144,9 @@ def _install(args: argparse.Namespace) -> int:
             print(f"[dry-run] url: https://{dns_name}")
         _preflight()
         return 0
-    _write_file(env_path, env_text, 0o600, dir_mode=0o700)
-    _write_file(unit_path, unit_text, 0o644)
+    write_private_file(env_path, env_text.encode())
+    unit_path.parent.mkdir(parents=True, exist_ok=True)
+    unit_path.write_text(unit_text, encoding="utf-8")
     print(f"Wrote {env_path}\nWrote {unit_path}")
     for cmd in () if args.no_start else sys_cmds:
         if rc := _run_checked(cmd):
@@ -280,7 +265,7 @@ def _mcp_result(msg: dict) -> dict:
         return {
             "protocolVersion": params.get("protocolVersion") or "2024-11-05",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "panvoice", "version": "0.1.0"},
+            "serverInfo": {"name": "panvoice", "version": __version__},
             "instructions": SPEAK_INSTRUCTION,
         }
     if method == "tools/list":

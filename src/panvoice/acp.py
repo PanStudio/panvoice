@@ -12,6 +12,7 @@ import atexit
 import json
 import logging
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -26,9 +27,11 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
+from panvoice import __version__
 from panvoice.push import default_state_dir
 from panvoice.line import (
     SPEAK_INSTRUCTION,
+    STDIO_LINE_LIMIT,
     Answer,
     Approval,
     ApprovalClosed,
@@ -62,6 +65,21 @@ TOOL_KIND_TO_ACTION_CLASS: dict[str, str] = {
     "other": "unknown",
 }
 
+# ACP calls every shell command "execute", whatever it does. These patterns, the ones PanCode itself uses
+# (pancode src/domains/safety/action-classifier.ts:83), lift a command into a class that waits for a tap.
+COMMAND_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("git_destructive", re.compile(r"\bgit\s+(push\s+(--force(?![\w-])|-f\b)|reset\s+--hard\b|clean\b|checkout\s+--\s+\.|branch\s+-D\b)", re.I)),
+    ("destructive", re.compile(r"\brm\s", re.I)),
+    (
+        "system_modify",
+        re.compile(
+            r"\b(sudo|doas)\b|\b(apt(-get)?|brew)\s+(install|remove|purge|uninstall|reinstall)|\bnpm\s+install\s+-g\b"
+            r"|\bpip\s+install\b|\bsystemctl\s|\bchmod\s+[0-7]{3,4}\s+/|\bchown\s",
+            re.I,
+        ),
+    ),
+)
+
 _LOCAL_BIN = str(Path.home() / ".local" / "bin")
 _MAX_PROJECTS = 40
 _PROJECT_DEPTH = 2
@@ -79,7 +97,6 @@ class AdapterSpec:
 ADAPTERS: dict[str, AdapterSpec] = {
     "claude": AdapterSpec("claude", "Claude Code", ("claude-agent-acp",), "PANVOICE_ACP_CLAUDE"),
     "codex": AdapterSpec("codex", "Codex", ("codex-acp",), "PANVOICE_ACP_CODEX"),
-    "opencode": AdapterSpec("opencode", "OpenCode", ("opencode", "acp"), "PANVOICE_ACP_OPENCODE"),
 }
 
 # Modes that require user approval rather than auto-approving tool calls.
@@ -89,8 +106,14 @@ REQUIRED_MODES: dict[str, str] = {
 }
 
 
-def map_action_class(kind: str | None) -> str:
-    return TOOL_KIND_TO_ACTION_CLASS.get(kind.strip().lower(), "unknown") if kind else "unknown"
+def map_action_class(kind: str | None, command: str = "", paths: Sequence[str] = (), cwd: str = "") -> str:
+    action_class = TOOL_KIND_TO_ACTION_CLASS.get(kind.strip().lower(), "unknown") if kind else "unknown"
+    if action_class == "execute":
+        return next((cls for cls, pattern in COMMAND_CLASSES if pattern.search(command)), action_class)
+    # PanCode's write-path-outside-cwd: an edit that leaves the project waits for a tap.
+    if action_class == "write" and any(not Path(cwd, p).resolve().is_relative_to(cwd) for p in paths):
+        return "system_modify"
+    return action_class
 
 
 def _search_path() -> str:
@@ -185,17 +208,7 @@ def _format_duration(seconds: float) -> str:
     return f"{n} {unit}{'' if n == 1 else 's'}"
 
 
-def _summarize_tool_input(raw_input: Any) -> str:
-    if not isinstance(raw_input, Mapping):
-        return ""
-    for key in ("command", "file_path", "path", "url", "query"):
-        val = raw_input.get(key)
-        if isinstance(val, str) and (text := val.strip()):
-            return text if len(text) <= 120 else text[:117] + "..."
-    return ""
-
-
-def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: set[str]) -> Approval:
+def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: set[str], cwd: str) -> Approval:
     tc = params.get("toolCall") if isinstance(params.get("toolCall"), Mapping) else {}
     raw_id = str(tc.get("toolCallId") or f"acp-{rpc_id}")
     request_id, suffix = raw_id, 1
@@ -203,18 +216,18 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
         suffix += 1
         request_id = f"{raw_id}:{suffix}"
 
-    meta = tc.get("_meta") if isinstance(tc.get("_meta"), Mapping) else {}
-    claude_meta = meta.get("claudeCode") if isinstance(meta.get("claudeCode"), Mapping) else {}
-    tool = str(tc.get("name") or claude_meta.get("toolName") or tc.get("kind") or "tool")
+    # Claude Code titles a shell call with its command and describes it in rawInput; Codex titles it "Run command"
+    # and has no tool name. The card shows the command itself, and a call speaks the description.
+    raw = tc.get("rawInput") if isinstance(tc.get("rawInput"), Mapping) else {}
+    command = raw["command"].strip() if isinstance(raw.get("command"), str) else ""
     kind = tc.get("kind") if isinstance(tc.get("kind"), str) else None
-    reason = str(tc.get("title") or _summarize_tool_input(tc.get("rawInput")) or f"{tool} permission requested")
-    locs = tc.get("locations")
-    consequence = tuple(
-        loc["path"]
-        for loc in (locs[:3] if isinstance(locs, list) else ())
-        if isinstance(loc, Mapping) and isinstance(loc.get("path"), str) and loc["path"]
-    )
-    return Approval(request_id, tool, map_action_class(kind), reason, consequence)
+    tool = str(tc.get("name") or ("command" if command else kind) or "tool")
+    reason = command or str(tc.get("title") or f"{tool} permission requested")
+    locs = tc.get("locations") if isinstance(tc.get("locations"), list) else ()
+    paths = [loc["path"] for loc in locs if isinstance(loc, Mapping) and isinstance(loc.get("path"), str) and loc["path"]]
+    description = raw["description"].strip() if isinstance(raw.get("description"), str) else ""
+    described = [f"{description.rstrip('.')}."] if description else []  # a sentence, so speech does not run it into the next
+    return Approval(request_id, tool, map_action_class(kind, command, paths, cwd), reason, (*described, *paths[:3]))
 
 
 def _pick_permission_option(options: Sequence[Mapping[str, Any]], allow: bool) -> str | None:
@@ -243,13 +256,8 @@ class _PendingPermission:
 
 
 def _kill_process_group(pid: int, sig: int) -> None:
-    try:
+    with suppress(ProcessLookupError):
         os.killpg(pid, sig)
-    except ProcessLookupError:
-        pass
-    except PermissionError:
-        with suppress(ProcessLookupError):
-            os.kill(pid, sig)
 
 
 class _AcpSession:
@@ -276,7 +284,6 @@ class _AcpSession:
         self._pending_perms: dict[str, _PendingPermission] = {}
         self._turn_active = False
         self._turn_task: asyncio.Task[None] | None = None
-        self._loading = False
         self._closed = False
 
         self.phase = "idle"
@@ -294,8 +301,12 @@ class _AcpSession:
             raise LineError("ACP session is closed")
         return self.target.session_id
 
-    async def initialize(self, *, client_capabilities: Mapping[str, Any] | None = None, timeout: float = _RPC_TIMEOUT_SECS) -> None:
+    async def initialize(self) -> None:
         env = {**os.environ, "PATH": _search_path()}
+        if sys.prefix != sys.base_prefix:  # the daemon's own venv must not become the project's python
+            env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if p != os.path.join(sys.prefix, "bin"))
+            if env.get("VIRTUAL_ENV") == sys.prefix:
+                del env["VIRTUAL_ENV"]
         if self.agent == "codex":  # codex-acp merges CODEX_CONFIG into every session's config
             env.setdefault("CODEX_CONFIG", json.dumps({"developer_instructions": SPEAK_INSTRUCTION}))
         self._proc = await asyncio.create_subprocess_exec(
@@ -306,6 +317,7 @@ class _AcpSession:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
+            limit=STDIO_LINE_LIMIT,
         )
         self._reader_task = asyncio.create_task(self._read_loop(), name=f"acp-read-{self.agent}")
         self._stderr_task = asyncio.create_task(self._drain_stderr(), name=f"acp-err-{self.agent}")
@@ -313,13 +325,9 @@ class _AcpSession:
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
-                "clientCapabilities": dict(client_capabilities) if client_capabilities is not None else {
-                    "fs": {"readTextFile": False, "writeTextFile": False},
-                    "terminal": False,
-                },
-                "clientInfo": {"name": "panvoice", "version": "0.0.1"},
+                "clientCapabilities": {"fs": {"readTextFile": False, "writeTextFile": False}, "terminal": False},
+                "clientInfo": {"name": "panvoice", "version": __version__},
             },
-            timeout=timeout,
         )
         self.capabilities = init.get("agentCapabilities", {}) if isinstance(init, Mapping) else {}
 
@@ -327,7 +335,9 @@ class _AcpSession:
         try:
             await self.initialize()
             if resume:
-                session_result = await self._resume_or_load(resume)
+                if "resume" not in self._session_capabilities():
+                    raise LineError(f"adapter {self.agent!r} does not support resuming sessions")
+                session_result = await self._rpc("session/resume", self._session_params({"sessionId": resume, "cwd": self.cwd}))
                 session_id = str(session_result.get("sessionId") or resume)
             else:
                 session_result = await self._rpc("session/new", self._session_params({"cwd": self.cwd}))
@@ -338,6 +348,10 @@ class _AcpSession:
         except Exception:
             await self.shutdown("startup failed")
             raise
+
+    def _session_capabilities(self) -> Mapping[str, Any]:
+        caps = self.capabilities.get("sessionCapabilities")
+        return caps if isinstance(caps, Mapping) else {}
 
     def _session_params(self, base: dict[str, Any]) -> dict[str, Any]:
         """Session params with the PanVoice MCP server, so the agent can speak on a call."""
@@ -357,31 +371,6 @@ class _AcpSession:
         if self.agent == "claude":  # speaking is never a permission prompt
             params["_meta"] = {"claudeCode": {"options": {"allowedTools": ["mcp__panvoice__speak"]}}}
         return params
-
-    async def _resume_or_load(self, session_id: str) -> dict[str, Any]:
-        session_caps = self.capabilities.get("sessionCapabilities")
-        can_resume = isinstance(session_caps, Mapping) and "resume" in session_caps
-        can_load = bool(self.capabilities.get("loadSession"))
-        params = self._session_params({"sessionId": session_id, "cwd": self.cwd})
-
-        if can_resume:
-            try:
-                return await self._rpc("session/resume", params)
-            except LineError:
-                if not can_load:
-                    raise
-        if not can_load:
-            raise LineError(f"adapter {self.agent!r} does not support resuming sessions")
-
-        self._loading = True
-        try:
-            res = await self._rpc("session/load", params)
-            # Replayed history is not news; drop it rather than speak it.
-            self._msg_buf.clear()
-            self._msg_id = None
-            return res
-        finally:
-            self._loading = False
 
     async def _configure_session(self, session_id: str, session_result: Mapping[str, Any]) -> None:
         # Enforce user-approval mode so tool calls surface through session/request_permission.
@@ -435,9 +424,8 @@ class _AcpSession:
         self._subscribers.discard(queue)
 
     def _emit(self, event: LineEvent) -> None:
-        if not self._loading:
-            for queue in list(self._subscribers):
-                queue.put_nowait(event)
+        for queue in list(self._subscribers):
+            queue.put_nowait(event)
 
     def speak(self, text: str) -> None:
         self._emit(Said(text=text, kind="response"))
@@ -480,10 +468,10 @@ class _AcpSession:
             raise
         return req_id, fut
 
-    async def _rpc(self, method: str, params: Mapping[str, Any], timeout: float | None = _RPC_TIMEOUT_SECS) -> dict[str, Any]:
+    async def _rpc(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
         req_id, fut = await self._send_rpc(method, params)
         try:
-            msg = await asyncio.wait_for(fut, timeout=timeout) if timeout is not None else await fut
+            msg = await asyncio.wait_for(fut, timeout=_RPC_TIMEOUT_SECS)
         except TimeoutError as exc:
             self._pending_rpc.pop(req_id, None)
             raise LineError(f"ACP {method} timed out") from exc
@@ -498,7 +486,7 @@ class _AcpSession:
         if not cleaned:
             raise LineError("message text is required")
         if self._turn_active:
-            raise LineError("a turn is already running")
+            raise LineError("I'm still working on the last request. Say stop to interrupt it.")
 
         self._turn_active = True
         self._set_phase("working")
@@ -519,18 +507,18 @@ class _AcpSession:
             raise
         except Exception as exc:
             msg = {"error": {"message": str(exc)}}
-        agent = ADAPTERS[self.agent].name
-        if "error" in msg:
-            event = RunEvent("run.failed", {"agentId": agent, "reason": _rpc_error_detail(msg)})
-        else:
-            result = msg.get("result") if isinstance(msg.get("result"), Mapping) else {}
-            stop_reason = str(result.get("stopReason") or "end_turn")
-            kind = "run.completed" if stop_reason == "end_turn" else "run.failed"
-            event = RunEvent(kind, {"agentId": agent, "stopReason": stop_reason})
+        result = msg.get("result") if isinstance(msg.get("result"), Mapping) else {}
+        stop_reason = str(result.get("stopReason") or "end_turn")
         # Emit the answer, then the outcome, then idle so a listener knows the turn is over.
         self._flush_message()
         self._turn_active = False
-        self._emit(event)
+        agent = {"agentId": ADAPTERS[self.agent].name}
+        if "error" in msg:
+            self._emit(RunEvent("run.failed", {**agent, "reason": _rpc_error_detail(msg)}))
+        elif stop_reason == "end_turn":
+            self._emit(RunEvent("run.completed", {**agent, "stopReason": stop_reason}))
+        elif stop_reason != "cancelled":  # the operator's own stop or deny (Codex ends the turn on a deny) is no outcome
+            self._emit(RunEvent("run.failed", {**agent, "stopReason": stop_reason, "reason": stop_reason.replace("_", " ")}))
         self._set_phase("idle")
 
     async def interrupt(self) -> str:
@@ -578,11 +566,9 @@ class _AcpSession:
         return {
             "session_id": self.target.session_id,
             "agent": self.agent,
-            "host": self.target.host,
             "cwd": self.cwd,
             "title": self.title,
             "phase": self.phase,
-            "open_approvals": len(self._pending_perms),
         }
 
     async def _read_loop(self) -> None:
@@ -599,8 +585,6 @@ class _AcpSession:
                     continue
                 if isinstance(msg, Mapping):
                     await self._dispatch(msg)
-        except asyncio.CancelledError:
-            raise
         except Exception:
             logger.exception("ACP reader failed for %s", self.agent)
         finally:
@@ -608,14 +592,11 @@ class _AcpSession:
 
     async def _drain_stderr(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
-        try:
-            async for raw in self._proc.stderr:
-                if text := raw.decode(errors="replace").rstrip():
-                    self._stderr_tail.append(text)
-                    if len(self._stderr_tail) > 20:
-                        del self._stderr_tail[0]
-        except asyncio.CancelledError:
-            raise
+        async for raw in self._proc.stderr:
+            if text := raw.decode(errors="replace").rstrip():
+                self._stderr_tail.append(text)
+                if len(self._stderr_tail) > 20:
+                    del self._stderr_tail[0]
 
     async def _dispatch(self, msg: Mapping[str, Any]) -> None:
         has_id = msg.get("id") is not None
@@ -639,7 +620,7 @@ class _AcpSession:
 
     def _handle_permission_request(self, rpc_id: int | str, params: Mapping[str, Any]) -> None:
         self._flush_message()
-        approval = _build_approval(rpc_id, params, set(self._pending_perms))
+        approval = _build_approval(rpc_id, params, set(self._pending_perms), self.cwd)
         raw_options = params.get("options")
         options = tuple(dict(o) for o in raw_options if isinstance(o, Mapping)) if isinstance(raw_options, list) else ()
         self._pending_perms[approval.request_id] = _PendingPermission(rpc_id, approval, options)
@@ -660,21 +641,15 @@ class _AcpSession:
         elif kind == "session_info_update":
             if isinstance(update.get("title"), str) and (title := update["title"].strip()):
                 self.title = title
-        elif kind == "user_message_chunk":
-            if self._loading:
-                self._flush_message()
         elif kind == "tool_call":
             self._flush_message()
-            if not self._loading:
-                label = str(update.get("name") or update.get("kind") or "running").strip().lower()
-                self._set_phase(f"tool:{label}")
+            self._set_phase(f"tool:{str(update.get('name') or update.get('kind') or 'running').strip().lower()}")
         elif kind == "tool_call_update":
-            if not self._loading and str(update.get("status") or "").lower() in ("completed", "failed") and self._turn_active and not self._pending_perms:
+            if str(update.get("status") or "").lower() in ("completed", "failed") and self._turn_active and not self._pending_perms:
                 self._set_phase("working")
         elif kind == "plan":
             self._flush_message()
-            if not self._loading:
-                self._set_phase("planning")
+            self._set_phase("planning")
 
     def _close_state(self, reason: str, *, flush: bool = False) -> None:
         if self._closed:
@@ -804,10 +779,7 @@ _SESSIONS: dict[str, _AcpSession] = {}
 
 def _get_session(session_id: str) -> _AcpSession | None:
     session = _SESSIONS.get(session_id)
-    if session is not None and not session.is_alive:
-        _SESSIONS.pop(session_id, None)
-        return None
-    return session
+    return session if session is not None and session.is_alive else None
 
 
 def _discard_session(session_id: str, session: _AcpSession) -> None:
@@ -831,17 +803,15 @@ def _terminate_all_sync() -> None:
 atexit.register(_terminate_all_sync)
 
 
-async def start_session(
-    agent: str,
-    cwd: str,
-    resume: str | None = None,
-    command: Sequence[str] | None = None,
-) -> Target:
+def _session_for(agent: str, cwd: str, command: Sequence[str] | None) -> _AcpSession:
     path = Path(cwd).expanduser().resolve()
     if not path.is_dir():
         raise LineError(f"working directory does not exist: {cwd}")
-    cmd = list(command) if command is not None else resolve_adapter_command(agent)
-    session = _AcpSession(agent=agent, cwd=str(path), command=cmd)
+    return _AcpSession(agent, str(path), command if command is not None else resolve_adapter_command(agent))
+
+
+async def start_session(agent: str, cwd: str, resume: str | None = None, command: Sequence[str] | None = None) -> Target:
+    session = _session_for(agent, cwd, command)
     target = await session.start(resume=resume)
     existing = _get_session(target.session_id)
     if existing is not None and existing is not session:
@@ -870,13 +840,7 @@ async def end_session(session_id: str) -> bool:
 
 
 def list_active_sessions() -> list[dict[str, Any]]:
-    live: list[dict[str, Any]] = []
-    for sid, session in list(_SESSIONS.items()):
-        if not session.is_alive:
-            _SESSIONS.pop(sid, None)
-        else:
-            live.append(session.summary_dict())
-    return live
+    return [session.summary_dict() for session in _SESSIONS.values() if session.is_alive]
 
 
 async def close_all() -> None:
@@ -886,38 +850,28 @@ async def close_all() -> None:
         await asyncio.gather(*(s.shutdown("daemon shutting down") for s in sessions), return_exceptions=True)
 
 
-async def list_resumable_sessions(
-    agent: str,
-    cwd: str,
-    command: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    path = Path(cwd).expanduser().resolve()
-    if not path.is_dir():
-        raise LineError(f"working directory does not exist: {cwd}")
-    cmd = list(command) if command is not None else resolve_adapter_command(agent)
-    session = _AcpSession(agent=agent, cwd=str(path), command=cmd)
+async def list_resumable_sessions(agent: str, cwd: str, command: Sequence[str] | None = None) -> dict[str, Any]:
+    session = _session_for(agent, cwd, command)
     try:
-        await session.initialize(client_capabilities={}, timeout=15.0)
-        caps = session.capabilities
-        session_caps = caps.get("sessionCapabilities") if isinstance(caps, Mapping) else {}
-        can_list = isinstance(session_caps, Mapping) and "list" in session_caps
-        can_resume = bool(caps.get("loadSession")) or (isinstance(session_caps, Mapping) and "resume" in session_caps)
-        if not can_list:
+        await session.initialize()
+        session_caps = session._session_capabilities()
+        can_resume = "resume" in session_caps
+        if not can_resume or "list" not in session_caps:
             return {"sessions": [], "supported": can_resume}
 
-        listed = await session._rpc("session/list", {"cwd": str(path)}, timeout=15.0)
+        listed = await session._rpc("session/list", {"cwd": session.cwd})
         raw_sessions = listed.get("sessions") if isinstance(listed.get("sessions"), list) else []
         sessions = [
             {
                 "session_id": str(item["sessionId"]),
                 "title": str(item.get("title") or item["sessionId"]),
                 "updated_at": item.get("updatedAt"),
-                "cwd": str(item.get("cwd") or path),
+                "cwd": str(item.get("cwd") or session.cwd),
             }
             for item in raw_sessions
             if isinstance(item, Mapping) and item.get("sessionId")
         ]
-        return {"sessions": sessions, "supported": can_resume}
+        return {"sessions": sessions, "supported": True}
     finally:
         await session.shutdown("history query finished")
 
@@ -959,11 +913,6 @@ async def get_history(agent: str = Query(...), cwd: str = Query(...)) -> dict[st
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-
-
-@router.get("/sessions")
-async def get_active_sessions() -> dict[str, list[dict[str, Any]]]:
-    return {"sessions": list_active_sessions()}
 
 
 @router.post("/sessions")

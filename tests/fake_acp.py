@@ -25,8 +25,8 @@ def notify_update(session_id: str, update: dict) -> None:
     emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": update}})
 
 
-def notify_chunk(session_id: str, text: str, update_type: str = "agent_message_chunk") -> None:
-    notify_update(session_id, {"sessionUpdate": update_type, "content": {"type": "text", "text": text}})
+def notify_chunk(session_id: str, text: str) -> None:
+    notify_update(session_id, {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}})
 
 
 def request_permission(session_id: str, kind: str | None) -> dict:
@@ -98,7 +98,6 @@ def handle_prompt(rpc_id: int, params: dict) -> None:
 
 def main() -> None:
     global _MODE
-    load_only = os.environ.get("FAKE_ACP_LOAD_ONLY") == "1"
     fail_set_mode = os.environ.get("FAKE_ACP_FAIL_SET_MODE") == "1"
     session_counter = 0
 
@@ -116,8 +115,7 @@ def main() -> None:
 
         method, params, rpc_id = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method == "initialize":
-            caps = {"list": {}} if load_only else {"list": {}, "resume": {}}
-            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "0.1.0"}, "agentCapabilities": {"loadSession": True, "sessionCapabilities": caps}}})
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "0.1.0"}, "agentCapabilities": {"sessionCapabilities": {"list": {}, "resume": {}}}}})
         elif method == "session/new":
             session_counter += 1
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": f"fake-sess-{session_counter}", "modes": {"currentModeId": _MODE, "availableModes": [{"id": "default", "name": "Manual"}, {"id": "read-only", "name": "Ask for approval"}, {"id": "auto", "name": "Auto"}]}}})
@@ -131,13 +129,6 @@ def main() -> None:
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessions": [{"sessionId": "hist-1", "cwd": params.get("cwd", ""), "title": "Prior session", "updatedAt": "2026-12-10T12:00:00Z"}]}})
         elif method == "session/resume":
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": params["sessionId"]}})
-        elif method == "session/load":
-            sid = params["sessionId"]
-            notify_chunk(sid, "Old prompt", "user_message_chunk")
-            notify_chunk(sid, "Old answer.")
-            notify_chunk(sid, "Latest prompt", "user_message_chunk")
-            notify_chunk(sid, "Latest historical reply. Second sentence.")
-            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": sid}})
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rpc_id, params), daemon=True).start()
         elif method == "session/cancel":

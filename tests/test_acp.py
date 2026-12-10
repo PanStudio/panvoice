@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 
 from panvoice import acp
-from panvoice.line import Approval, ApprovalClosed, ApprovalOpened, Closed, LineError, Phase, Said, Target, voice_approvable
+from panvoice.line import Approval, ApprovalClosed, ApprovalOpened, Closed, LineError, Phase, RunEvent, Said, Target, voice_approvable
 
 FAKE_ACP_CMD = [sys.executable, str(Path(__file__).parent / "fake_acp.py")]
 
@@ -74,7 +74,8 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
         assert await line1.interrupt() == "cancelled"
         cancel_batch = await _collect_until(ev1, lambda e: e == Phase("idle"))
         await _collect_until(ev2, lambda e: e == Phase("idle"))
-        assert (cancel_batch[-2].kind, cancel_batch[-2].payload["stopReason"]) == ("run.failed", "cancelled")
+        # A turn the operator stopped is no outcome: nothing reports it as failed.
+        assert not any(isinstance(e, RunEvent) for e in cancel_batch)
 
         await line1.close()
         assert await anext(ev1) == Closed("line closed")
@@ -91,7 +92,7 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_permission_tiering_codex_mode_and_load_replay(monkeypatch, tmp_path):
+async def test_permission_tiering_and_codex_mode(monkeypatch, tmp_path):
     for acp_kind, expected_class, expected_voice in (
         ("read", "read", True), ("search", "read", True), ("fetch", "read", True),
         ("edit", "write", True), ("move", "write", True), ("execute", "execute", True),
@@ -100,6 +101,18 @@ async def test_permission_tiering_codex_mode_and_load_replay(monkeypatch, tmp_pa
     ):
         assert acp.map_action_class(acp_kind) == expected_class
         assert voice_approvable(Approval("id", "tool", expected_class, "reason")) is expected_voice
+
+    # ACP calls every shell command execute; one PanCode would hold for a tap is held here too, and so is an edit
+    # outside the project. The card shows the command itself, as Codex sends it, and the description for speech.
+    for command, expected in (
+        ("pytest -q", "execute"), ("rm -rf build", "destructive"), ("git push --force", "git_destructive"),
+        ("git reset --hard HEAD~1", "git_destructive"), ("sudo make install", "system_modify"), ("pip install x", "system_modify"),
+    ):
+        call = {"toolCall": {"toolCallId": "t", "kind": "execute", "title": "Run command", "rawInput": {"command": command, "description": "Do it"}}}
+        assert acp._build_approval(1, call, set(), "/p") == Approval("t", "command", expected, command, ("Do it.",))
+    for path, expected in (("/p/src/a.py", "write"), ("src/a.py", "write"), ("/etc/hosts", "system_modify"), ("../x", "system_modify")):
+        edit = {"toolCall": {"toolCallId": "t", "name": "Write", "kind": "edit", "title": "Write a", "locations": [{"path": path}]}}
+        assert acp._build_approval(1, edit, {"t"}, "/p") == Approval("t:2", "Write", expected, "Write a", (path,))
 
     repo = _init_git_repo(tmp_path / "repo")
     target = await acp.start_session("codex", str(repo), command=FAKE_ACP_CMD)
@@ -133,18 +146,6 @@ async def test_permission_tiering_codex_mode_and_load_replay(monkeypatch, tmp_pa
     with pytest.raises(LineError, match="mode switch refused"):
         await acp.start_session("codex", str(repo), command=FAKE_ACP_CMD)
     assert acp.list_active_sessions() == []
-    monkeypatch.delenv("FAKE_ACP_FAIL_SET_MODE")
-
-    # session/load suppresses replayed history.
-    monkeypatch.setenv("FAKE_ACP_LOAD_ONLY", "1")
-    loaded = await acp.start_session("codex", str(repo), resume="hist-1", command=FAKE_ACP_CMD)
-    load_line = acp.open_line(loaded)
-    try:
-        await load_line.open()
-        assert (await load_line.brief()).startswith("Idle for ") and load_line._queue.empty()
-    finally:
-        await load_line.close()
-        await acp.end_session(loaded.session_id)
 
 
 @pytest.mark.asyncio
@@ -184,7 +185,9 @@ async def test_router_endpoints_and_project_root_containment(monkeypatch, tmp_pa
 
             started = (await client.post("/api/agents/sessions", json={"agent": "claude", "cwd": str(repo_new)})).json()
             assert started == {"session_id": "fake-sess-1", "host": None, "agent": "claude"}
-            assert len((await client.get("/api/agents/sessions")).json()["sessions"]) == 1
+            assert [s["session_id"] for s in acp.list_active_sessions()] == ["fake-sess-1"]
             assert (await client.delete(f"/api/agents/sessions/{started['session_id']}")).json()["ended"] is True
+            resumed = await client.post("/api/agents/sessions", json={"agent": "claude", "cwd": str(repo_new), "resume": "hist-1"})
+            assert resumed.json()["session_id"] == "hist-1"
     finally:
         await acp.close_all()

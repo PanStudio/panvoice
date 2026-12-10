@@ -227,7 +227,7 @@ async def run_headless_call(
     wav_paths: list[Path],
     out_path: Path,
     *,
-    session: str | None = None,
+    session: str,
     host: str | None = None,
     threshold: int = 250,
     turn_silence: float = 2.5,
@@ -263,12 +263,7 @@ async def run_headless_call(
         offer = await pc.createOffer()
         await pc.setLocalDescription(offer)
 
-        payload: dict[str, str] = {
-            "sdp": pc.localDescription.sdp,
-            "type": pc.localDescription.type,
-        }
-        if session is not None:
-            payload["session"] = session
+        payload: dict[str, str] = {"sdp": pc.localDescription.sdp, "type": pc.localDescription.type, "session": session}
         if host is not None:
             payload["host"] = host
 
@@ -342,8 +337,8 @@ def main() -> int:
     parser.add_argument("wavs", nargs="+", type=Path, help="Input WAV utterance file(s)")
     parser.add_argument("--url", default="http://127.0.0.1:8765", help="Daemon base URL")
     parser.add_argument("-o", "--out", type=Path, default=Path("/tmp/panvoice_reply.wav"), help="Recorded reply WAV path")
-    parser.add_argument("--session", help="Optional PanCode session ID to attach")
-    parser.add_argument("--host", help="Optional SSH host for the PanCode session")
+    parser.add_argument("--session", required=True, help="Session to call: a PanCode session ID or one PanVoice started")
+    parser.add_argument("--host", help="SSH host of a PanCode session on another machine")
     parser.add_argument("--threshold", type=int, default=250, help="Int16 non-silent sample threshold")
     parser.add_argument("--turn-silence", type=float, default=2.5, help="Seconds of silence marking end of reply")
     parser.add_argument("--reply-timeout", type=float, default=30.0, help="Seconds to wait for reply per utterance")

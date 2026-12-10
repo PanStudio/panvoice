@@ -21,6 +21,9 @@ COMMANDS = frozenset({"say", "talk", "ask", "brief", "interrupt", "decide", "rep
 # yes answers these; every other class, unknown included, waits for a tap on a screen.
 VOICE_APPROVABLE = frozenset({"read", "write", "execute", "dispatch"})
 
+# asyncio's default of 64 KiB per line is less than a long transcript replay or a file an agent writes.
+STDIO_LINE_LIMIT = 64 * 1024 * 1024
+
 # How a coding agent PanVoice starts learns to use `panvoice mcp`: MCP server instructions for
 # Claude Code, developer instructions for Codex.
 SPEAK_INSTRUCTION = (

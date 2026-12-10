@@ -11,6 +11,7 @@ src/cli/session-attach.ts (stdio relay), src/interactive/attach-host.ts.
 
 import asyncio
 import json
+import logging
 import shlex
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
@@ -19,6 +20,7 @@ from uuid import uuid4
 
 from panvoice.line import (
     COMMANDS,
+    STDIO_LINE_LIMIT,
     Answer,
     Approval,
     ApprovalClosed,
@@ -41,6 +43,8 @@ from panvoice.line import (
     Target,
 )
 
+logger = logging.getLogger(__name__)
+
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
@@ -56,11 +60,16 @@ def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> 
 
 async def list_sessions(host: str | None = None, pancode: str = "pancode") -> list[dict]:
     """Live PanCode sessions on a host, as `pancode session list --json` reports them."""
-    proc = await asyncio.create_subprocess_exec(
-        *command(host, ["session", "list", "--json"], pancode),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-    )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command(host, ["session", "list", "--json"], pancode),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError:
+        if host is None:
+            return []  # no PanCode on this machine, so no PanCode sessions: a Claude Code or Codex only install
+        raise
     out, err = await proc.communicate()
     if proc.returncode != 0:
         raise LineError(err.decode().strip() or f"session list exited {proc.returncode}")
@@ -150,6 +159,7 @@ class AttachLine:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            limit=STDIO_LINE_LIMIT,
         )
         self._hello = asyncio.get_running_loop().create_future()
         self._reader = asyncio.create_task(self._read())
@@ -261,38 +271,45 @@ class AttachLine:
     async def _read(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None and self._proc.stderr is not None
         assert self._hello is not None
-        closed_sent = False
-        async for line in self._proc.stdout:
-            raw = json.loads(line)
-            match raw.get("type"):
-                case "hello":
-                    if not self._hello.done():
-                        self._hello.set_result(raw)
-                case "role":
-                    self.role = raw["role"]
-                    self._manifest = _manifest_from_wire(raw)
-                    self._events.put_nowait(ManifestChanged(self._manifest))
-                case "talk.delta" if raw.get("id") in self._talks:
-                    self._talks[raw["id"]].feed(raw["text"])
-                case "talk.done" if raw.get("id") in self._talks:
-                    done = TalkDone(raw.get("text", ""), raw.get("action", "answered"), raw.get("turnId") or "")
-                    self._talks.pop(raw["id"]).finish(done)
-                case "error" if raw.get("id") in self._talks:
-                    self._talks.pop(raw["id"]).finish(LineError(raw["message"]))
-                case "brief":
-                    self._replies["brief"].put_nowait(raw)
-                case "answer":
-                    self._replies["ask"].put_nowait(raw)
-                case "ok" | "error" if raw.get("command") in self._replies:
-                    self._replies[raw["command"]].put_nowait(raw)
-                case "error" if not self._hello.done():
-                    self._hello.set_exception(LineError(raw["message"]))
-                case _:
-                    if (event := _event(raw)) is not None:
-                        if isinstance(event, Closed):
-                            closed_sent = True
-                        self._events.put_nowait(event)
-        reason = (await self._proc.stderr.read()).decode().strip() or "attach ended"
+        closed_sent, reason = False, ""
+        try:
+            async for line in self._proc.stdout:
+                raw = json.loads(line)
+                match raw.get("type"):
+                    case "hello":
+                        if not self._hello.done():
+                            self._hello.set_result(raw)
+                    case "role":
+                        self.role = raw["role"]
+                        self._manifest = _manifest_from_wire(raw)
+                        self._events.put_nowait(ManifestChanged(self._manifest))
+                    case "talk.delta" if raw.get("id") in self._talks:
+                        self._talks[raw["id"]].feed(raw["text"])
+                    case "talk.done" if raw.get("id") in self._talks:
+                        done = TalkDone(raw.get("text", ""), raw.get("action", "answered"), raw.get("turnId") or "")
+                        self._talks.pop(raw["id"]).finish(done)
+                    case "error" if raw.get("id") in self._talks:
+                        self._talks.pop(raw["id"]).finish(LineError(raw["message"]))
+                    case "brief":
+                        self._replies["brief"].put_nowait(raw)
+                    case "answer":
+                        self._replies["ask"].put_nowait(raw)
+                    case "ok" | "error" if raw.get("command") in self._replies:
+                        self._replies[raw["command"]].put_nowait(raw)
+                    case "error" if not self._hello.done():
+                        self._hello.set_exception(LineError(raw["message"]))
+                    case _:
+                        if (event := _event(raw)) is not None:
+                            if isinstance(event, Closed):
+                                closed_sent = True
+                            self._events.put_nowait(event)
+        except Exception as exc:
+            # A line this reader cannot take ends the attach with a Closed, so the hub attaches again; left
+            # alone the reader would die and every command and event after it would wait forever.
+            logger.exception("attach reader failed for session %s", self.target.session_id)
+            self._proc.kill()
+            reason = f"attach reader failed: {exc}"
+        reason = reason or (await self._proc.stderr.read()).decode().strip() or "attach ended"
         await self._proc.wait()
         self._closed = True
         if not self._hello.done():

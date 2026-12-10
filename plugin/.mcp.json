@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "panvoice": {
-      "command": "panvoice",
-      "args": ["mcp"]
-    }
-  }
-}
