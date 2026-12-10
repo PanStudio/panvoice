@@ -1,5 +1,6 @@
 """Pipecat 1.18 voice pipeline runner for a single SmallWebRTC call."""
 
+from aiortc import rtcrtpreceiver
 from loguru import logger
 
 from pipecat.pipeline.pipeline import Pipeline
@@ -23,6 +24,12 @@ from panvoice.voice.tts import create_tts
 from panvoice.voice.turns import user_turn_params
 
 AUDIO_IN_SAMPLE_RATE = 16000
+
+# aiortc holds three 20 ms packets of incoming audio back for reordering (rtcrtpreceiver.py:305), so the
+# end of every utterance reaches VAD 60 ms late. The call only listens, so releasing each packet once its
+# successor is complete keeps reordering safety for one packet and gives back 40 ms per turn.
+_JitterBuffer = rtcrtpreceiver.JitterBuffer
+rtcrtpreceiver.JitterBuffer = lambda capacity, prefetch=0, is_video=False: _JitterBuffer(capacity, min(prefetch, 2), is_video)
 
 
 async def run_call(connection: SmallWebRTCConnection, line: Line, manifest: Manifest) -> None:

@@ -18,12 +18,13 @@ from panvoice.line import (
     Question,
     QuestionClosed,
     QuestionOpened,
+    RunEvent,
     TalkDone,
     Target,
     voice_approvable,
 )
 from panvoice.pancode import AttachLine
-from panvoice.voice.bridge import LineBridge, match_option, spoken_gist
+from panvoice.voice.bridge import LineBridge, match_option, spoken_gist, yes_or_no
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -124,23 +125,40 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         monkeypatch.setenv(key, value)
     spoken = await _call(
         AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE),
-        "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(),
+        "Stop.", "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(), "never mind",
     )
     assert spoken == [
         # The open cards, once each; the replayed response and a delta for an unknown talk stay silent.
-        "Approval needed for bash, git destructive: git reset --hard. Discards local changes. Please tap Approve or Deny on your screen.",
+        "Approval needed for bash, git destructive. Discards local changes. Please tap Approve or Deny on your screen.",
         "Which branch should I target? Options: main, dev.",
+        # A stop word interrupts the running turn.
+        "Stopped.",
         # A yes never decides a card that needs a tap.
         "That one needs a tap on your screen. Please tap Approve or Deny.",
         "Sent.",
         "All quiet.", "Tests pass.",
-        "Approval needed for bash, execute: run the tests. Say yes to approve or no to deny.",
+        "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
         "All quiet.", "Tests pass.",
         "Approved.",
         # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
         "Let me check.",
         "The steered turn is done.",
+        # Idle, a stop word is only words for the agent.
+        "All quiet.", "Tests pass.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("utterance", "verdict"),
+    [
+        ("Yes.", True), ("yeah do it please", True), ("Yes, go ahead and do it.", True), ("okay sounds good", True), ("Yes, sir.", True), ("Yes, correct.", True),
+        ("No.", False), ("no leave it", False), ("Do not do it.", False), ("nope, not now", False),
+        ("yes but run the linter first", None), ("yes what does it change?", None), ("ok?", None),
+        ("no wait I want to change the test", None), ("tell me more", None), ("", None),
+    ],
+)
+def test_yes_or_no(utterance, verdict):
+    assert yes_or_no(utterance) is verdict
 
 
 @pytest.mark.asyncio
@@ -148,6 +166,9 @@ async def test_router_say_fallback_and_talk_errors(monkeypatch):
     monkeypatch.setenv("FAKE_PANCODE_CEILING", "pair")
     spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests")
     assert spoken[1:] == ["On it.", "All 8 tests passed."]
+    assert [RunEvent("run.completed", {"agentId": a}).summary() for a in ("verifier", "worker-1", "Claude Code", "")] == [
+        "The verifier finished.", "Worker 1 finished.", "Claude Code finished.", "A worker finished."
+    ]
     assert spoken_gist("Fixed it in `calc.py`:\n```diff\n-a\n+b\n```") == "Fixed it in."
     assert match_option("the second one", Question("Pick?", options=(Option("Add"), Option("Subtract")))) == "Subtract"
     assert match_option("subtrack", Question("Pick?", options=(Option("Add"), Option("Subtract")))) == "Subtract"

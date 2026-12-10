@@ -9,6 +9,7 @@ protocol.
 """
 
 import asyncio
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
@@ -126,7 +127,11 @@ class RunEvent:
 
     def summary(self) -> str:
         """One short sentence for a notification or for speech."""
-        agent = str(self.payload.get("agentId") or "A worker")
+        # An id such as "verifier" or "build_runner" reads as "The verifier"; a proper name such as "Claude Code" stays.
+        name = " ".join(re.split(r"[-_\s]+", str(self.payload.get("agentId") or ""))).strip()
+        if name and name == name.lower() and not name[-1].isdigit():
+            name = f"the {name}"
+        agent = name[:1].upper() + name[1:] if name else "A worker"
         if self.kind == "run.completed":
             outcome = str(self.payload.get("outcome") or "").strip()
             return f"{agent} finished with {outcome}." if outcome and outcome != "succeeded" else f"{agent} finished."

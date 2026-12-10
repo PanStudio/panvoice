@@ -43,18 +43,23 @@ from panvoice.line import (
     voice_approvable,
 )
 
-_YES = frozenset(
-    "yes|yeah|yep|yup|sure|ok|okay|approve|approved|allow|allow it|approve it|go ahead|do it|yes please|"
-    "yes go ahead|yeah go ahead|yes approve|sounds good|confirm|confirmed".split("|")
-)
-_NO = frozenset(
-    "no|nope|nah|deny|denied|deny it|reject|don't|do not|no thanks|no deny|don't do it|do not do it|decline".split("|")
-)
+# A verdict is a head word followed only by a few filler words: "yeah do it please", "no leave it".
+# Any other word, such as a second verb or a question, sends the utterance to the agent instead.
+_HEADS = {
+    True: frozenset("yes yeah yep yup sure ok okay approve approved allow go do confirm confirmed sounds".split()),
+    False: frozenset("no nope nah not deny denied reject decline don't".split()),
+}
+_FILLER = {
+    True: frozenset("go ahead and do it please sure thanks thank you now then that just yes yeah ok okay approve allow sounds good right sir correct".split()),
+    False: frozenset("no nope not don't do it that leave alone thanks thank you please just deny for now".split()),
+}
+_STOP = frozenset({"stop", "cancel", "hold on", "wait stop", "never mind", "stop that", "stop it", "stop please", "please stop"})
 _ORDINALS = ("first|one|1", "second|two|2", "third|three|3", "fourth|four|4")
 _FILLER_RE = re.compile(r"^(?:(?:let's|let us|i'll|i will|i|we)\s+)?(?:go with|pick|choose|select|take|use|the|option|number)\s+|\s+(?:please|one|option)$")
 _FENCE_RE = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
 _MARKUP_RE = re.compile(r"[`*]+|^\s*(?:#+|>|[-+*]|\d+\.)\s+")
-_CODEISH_RE = re.compile(r"\S*[/\\]\S*|\S+\.(?:py|ts|tsx|js|jsx|json|md|toml|ya?ml|sh|rs|go|txt|html|css)\b|(?<!\S)--?\w[\w-]*")
+_CODEISH_RE = re.compile(r"\S*[/\\]\S*|\S+\.(?:py|ts|tsx|js|jsx|json|md|toml|ya?ml|sh|rs|go|txt|html|css|ipynb)\b|(?<!\S)--?\w[\w-]*")
+_SHELL_RE = re.compile(r"[|;&<>$=`{}\[\]]")
 _SENTENCE_RE = re.compile(r".+?[.!?](?=\s|$)")
 _ACK = "On it."
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
@@ -67,8 +72,13 @@ def _norm(text: str) -> str:
 
 def yes_or_no(text: str) -> bool | None:
     """True for a clear yes, False for a clear no, None for anything else."""
-    norm = _norm(text)
-    return True if norm in _YES else False if norm in _NO else None
+    words = re.sub(r"\bdo not\b", "don't", _norm(text)).split()
+    if not words or len(words) > 6 or text.rstrip().endswith("?"):
+        return None
+    for verdict in (True, False):
+        if words[0] in _HEADS[verdict] and all(w in _FILLER[verdict] for w in words[1:]):
+            return verdict
+    return None
 
 
 def match_option(text: str, question: Question) -> str | None:
@@ -104,9 +114,12 @@ def spoken_gist(text: str) -> str:
 
 
 def format_approval_speech(approval: Approval) -> str:
-    parts = [f"Approval needed for {approval.tool}, {approval.action_class.replace('_', ' ')}: {approval.reason}.", *approval.consequence]
-    parts.append("Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen.")
-    return " ".join(parts)
+    # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
+    reason = approval.reason.strip().rstrip(".")
+    lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
+    spoken = [s for s in lines if len(s) > 1 and s[:-1] != approval.tool and not (_SHELL_RE.search(s) or _CODEISH_RE.search(s))]
+    ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
+    return " ".join([f"Approval needed for {approval.tool}, {approval.action_class.replace('_', ' ')}.", *spoken, ask])
 
 
 def format_question_speech(questions: tuple[Question, ...]) -> str:
@@ -184,7 +197,13 @@ class LineBridge(FrameProcessor):
 
     async def _route(self, text: str) -> None:
         cmds = self._manifest.commands
+        logger.debug("Routing user turn: {!r}", text)
         try:
+            # Stop words interrupt a run; while the session is idle there is nothing to stop, so they are just words.
+            if "interrupt" in cmds and self._phase not in ("", *_DONE) and _norm(text) in _STOP:
+                await self._line.interrupt()
+                self._owed = False
+                return await self._speak("Stopped.")
             if self._approvals and (allow := yes_or_no(text)) is not None:
                 approval = next(reversed(self._approvals.values()))
                 if "decide" not in cmds or not voice_approvable(approval):
