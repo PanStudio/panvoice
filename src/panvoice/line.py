@@ -19,6 +19,14 @@ COMMANDS = frozenset({"say", "ask", "brief", "interrupt", "decide", "reply"})
 # yes answers these; every other class, unknown included, waits for a tap on a screen.
 VOICE_APPROVABLE = frozenset({"read", "write", "execute", "dispatch"})
 
+# How a coding agent PanVoice starts learns to use `panvoice mcp`: MCP server instructions for
+# Claude Code, developer instructions for Codex.
+SPEAK_INSTRUCTION = (
+    "The operator follows this session from their phone. When you have the answer or the outcome, call the "
+    "panvoice speak tool with it in one or two short spoken sentences, first person, before your written reply. "
+    "Speak results, not plans; keep code, paths and details in the written reply."
+)
+
 
 @dataclass(frozen=True)
 class Target:

@@ -1,10 +1,13 @@
 """PanVoice HTTP/SSE/WebRTC daemon."""
 
 import asyncio
+import hmac
 import ipaddress
 import json
 import logging
 import os
+import re
+import secrets
 import socket
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -45,11 +48,12 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine, list_sessions
-from panvoice.push import PushService, write_private_file
+from panvoice.push import PushService, default_state_dir, write_private_file
 
 logger = logging.getLogger(__name__)
 
 _LOCAL_HOSTNAME = socket.gethostname()
+_SPEAK_PATH = re.compile(r"/api/sessions/[^/]+/speak")
 _NO_AUTH_DETAIL = (
     "no identity configured: set PANVOICE_ALLOW (comma-separated Tailscale logins) "
     "or PANVOICE_DEV=1 for headerless loopback development"
@@ -114,13 +118,35 @@ def _default_web_dir() -> Path:
 
 
 class IdentityMiddleware:
-    """Authorize only allowlisted Tailscale logins, or headerless loopback when PANVOICE_DEV=1."""
+    """Authorize allowlisted Tailscale logins, or headerless loopback when PANVOICE_DEV=1.
+
+    One narrow exception: a headerless loopback POST to a speak endpoint carrying the daemon's
+    bearer token, which `panvoice mcp` reads from the 0600 file this writes at start.
+    """
 
     def __init__(self, app: Any) -> None:
         self.app = app
+        self._token = secrets.token_urlsafe(32)
+        write_private_file(default_state_dir() / "mcp-token", self._token.encode())
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers: dict[bytes, str] = {}
+        for key, value in scope.get("headers", ()):
+            headers.setdefault(key.lower(), value.decode("latin-1").strip())
+        login = headers.get(b"tailscale-user-login")
+        client = scope.get("client")
+        loopback = _is_loopback(client[0] if client else None)
+        if (
+            login is None
+            and loopback
+            and scope["method"] == "POST"
+            and _SPEAK_PATH.fullmatch(scope["path"])
+            and hmac.compare_digest(headers.get(b"authorization", ""), f"Bearer {self._token}")
+        ):
             await self.app(scope, receive, send)
             return
 
@@ -130,15 +156,10 @@ class IdentityMiddleware:
             await JSONResponse({"detail": _NO_AUTH_DETAIL}, status_code=403)(scope, receive, send)
             return
 
-        login = next(
-            (v.decode("latin-1").strip() for k, v in scope.get("headers", ()) if k.lower() == b"tailscale-user-login"),
-            None,
-        )
         if login is not None:
             authorized = bool(login) and login in allowed
         else:
-            client = scope.get("client")
-            authorized = dev and _is_loopback(client[0] if client else None)
+            authorized = dev and loopback
 
         if not authorized:
             await JSONResponse({"detail": "forbidden"}, status_code=403)(scope, receive, send)
@@ -766,6 +787,15 @@ def create_app() -> FastAPI:
     @app.post("/api/sessions/{session_id}/say")
     async def say(session_id: str, body: SayRequest, host: str | None = None) -> dict[str, str]:
         return await _detail_action(hub.say(session_id, body.text, host=host))
+
+    @app.post("/api/sessions/{session_id}/speak")
+    async def speak(session_id: str, body: SayRequest) -> dict[str, str]:
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="text is required")
+        if not acp.speak(session_id, text):
+            raise HTTPException(status_code=404, detail=f"no PanVoice-owned agent session {session_id!r}")
+        return {"detail": "spoken"}
 
     @app.post("/api/approvals/{request_id}")
     async def approve(request_id: str, body: ApprovalDecisionRequest) -> dict[str, str]:

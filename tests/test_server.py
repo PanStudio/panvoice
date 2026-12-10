@@ -150,3 +150,18 @@ async def test_identity_rules_and_dev_bypass(monkeypatch, tmp_path, caplog):
                 assert (await client.get("/api/push/key")).status_code == 403
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "alice@example.com"})).status_code == 200
                 assert (await client.get("/api/push/key", headers={"Tailscale-User-Login": "bob@example.com"})).status_code == 403
+
+            # The 0600 MCP token opens only the speak endpoint, only from loopback, never under a Tailscale identity.
+            token_file = tmp_path / "state" / "mcp-token"
+            assert token_file.stat().st_mode & 0o777 == 0o600
+            bearer = {"Authorization": f"Bearer {token_file.read_text()}"}
+            speak = ("/api/sessions/acp-x/speak", {"text": "hi"})
+            async with httpx.AsyncClient(transport=loopback, base_url="http://127.0.0.1") as client:
+                assert (await client.post(speak[0], json=speak[1], headers=bearer)).status_code == 404  # past identity
+                assert (await client.post(speak[0], json=speak[1], headers={"Authorization": "Bearer nope"})).status_code == 403
+                assert (await client.get("/api/push/key", headers=bearer)).status_code == 403
+                assert (await client.post("/api/approvals/r1", json={"allow": True}, headers=bearer)).status_code == 403
+                mallory = {**bearer, "Tailscale-User-Login": "mallory@example.com"}
+                assert (await client.post(speak[0], json=speak[1], headers=mallory)).status_code == 403
+            async with httpx.AsyncClient(transport=remote, base_url="http://100.64.0.9") as rclient:
+                assert (await rclient.post(speak[0], json=speak[1], headers=bearer)).status_code == 403

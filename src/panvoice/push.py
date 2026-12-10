@@ -21,6 +21,10 @@ DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "panvoice"
 DEFAULT_SUBJECT = "mailto:panvoice@localhost"
 
 
+def default_state_dir() -> Path:
+    return Path(os.environ.get("PANVOICE_STATE_DIR") or DEFAULT_STATE_DIR)
+
+
 def write_private_file(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
@@ -43,8 +47,7 @@ class PushService:
         subject: str | None = None,
         timeout_seconds: float = 10.0,
     ) -> None:
-        env_dir = os.environ.get("PANVOICE_STATE_DIR")
-        self.state_dir = state_dir or (Path(env_dir) if env_dir else DEFAULT_STATE_DIR)
+        self.state_dir = state_dir or default_state_dir()
         self.subject = subject or os.environ.get("PANVOICE_VAPID_SUBJECT") or DEFAULT_SUBJECT
         self.timeout_seconds = timeout_seconds
 

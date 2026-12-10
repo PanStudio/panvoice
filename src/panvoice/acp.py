@@ -12,8 +12,10 @@ import atexit
 import json
 import logging
 import os
+import secrets
 import shutil
 import signal
+import sys
 import time
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import suppress
@@ -24,7 +26,9 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
+from panvoice.push import default_state_dir
 from panvoice.line import (
+    SPEAK_INSTRUCTION,
     Answer,
     Approval,
     ApprovalClosed,
@@ -281,6 +285,7 @@ class _AcpSession:
         self._closed = False
 
         self.phase = "idle"
+        self.speak_id = f"acp-{secrets.token_hex(8)}"  # names this session to its `panvoice mcp` speak tool
         self._phase_since = time.monotonic()
         self._msg_buf: list[str] = []
         self._msg_id: str | None = None
@@ -296,6 +301,8 @@ class _AcpSession:
 
     async def initialize(self, *, client_capabilities: Mapping[str, Any] | None = None, timeout: float = _RPC_TIMEOUT_SECS) -> None:
         env = {**os.environ, "PATH": _search_path()}
+        if self.agent == "codex":  # codex-acp merges CODEX_CONFIG into every session's config
+            env.setdefault("CODEX_CONFIG", json.dumps({"developer_instructions": SPEAK_INSTRUCTION}))
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             cwd=self.cwd,
@@ -328,7 +335,7 @@ class _AcpSession:
                 session_result = await self._resume_or_load(resume)
                 session_id = str(session_result.get("sessionId") or resume)
             else:
-                session_result = await self._rpc("session/new", {"cwd": self.cwd, "mcpServers": []})
+                session_result = await self._rpc("session/new", self._session_params({"cwd": self.cwd}))
                 session_id = str(session_result["sessionId"])
             self.target = Target(session_id=session_id, host=None, agent=self.agent)
             await self._configure_session(session_id, session_result)
@@ -337,11 +344,30 @@ class _AcpSession:
             await self.shutdown("startup failed")
             raise
 
+    def _session_params(self, base: dict[str, Any]) -> dict[str, Any]:
+        """Session params with the PanVoice MCP server, so the agent can speak on a call."""
+        exe = Path(sys.executable).with_name("panvoice")
+        env = {
+            "PANVOICE_SESSION": self.speak_id,
+            "PANVOICE_URL": os.environ.get("PANVOICE_URL") or "http://127.0.0.1:8765",
+            "PANVOICE_STATE_DIR": str(default_state_dir()),
+        }
+        server = {
+            "name": "panvoice",
+            "command": str(exe) if os.access(exe, os.X_OK) else shutil.which("panvoice", path=_search_path()) or "panvoice",
+            "args": ["mcp"],
+            "env": [{"name": k, "value": v} for k, v in env.items()],
+        }
+        params = {**base, "mcpServers": [server]}
+        if self.agent == "claude":  # speaking is never a permission prompt
+            params["_meta"] = {"claudeCode": {"options": {"allowedTools": ["mcp__panvoice__speak"]}}}
+        return params
+
     async def _resume_or_load(self, session_id: str) -> dict[str, Any]:
         session_caps = self.capabilities.get("sessionCapabilities")
         can_resume = isinstance(session_caps, Mapping) and "resume" in session_caps
         can_load = bool(self.capabilities.get("loadSession"))
-        params = {"sessionId": session_id, "cwd": self.cwd, "mcpServers": []}
+        params = self._session_params({"sessionId": session_id, "cwd": self.cwd})
 
         if can_resume:
             try:
@@ -417,6 +443,9 @@ class _AcpSession:
         if not self._loading:
             for queue in list(self._subscribers):
                 queue.put_nowait(event)
+
+    def speak(self, text: str) -> None:
+        self._emit(Said(text=text, kind="response"))
 
     def _set_phase(self, phase: str) -> None:
         if phase != self.phase:
@@ -789,6 +818,14 @@ def _get_session(session_id: str) -> _AcpSession | None:
 def _discard_session(session_id: str, session: _AcpSession) -> None:
     if _SESSIONS.get(session_id) is session:
         _SESSIONS.pop(session_id, None)
+
+
+def speak(speak_id: str, text: str) -> bool:
+    """Relay an agent's speak tool call as a spoken response on its session's line."""
+    session = next((s for s in _SESSIONS.values() if s.speak_id == speak_id and s.is_alive), None)
+    if session is not None:
+        session.speak(text)
+    return session is not None
 
 
 def _terminate_all_sync() -> None:

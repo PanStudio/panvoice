@@ -16,10 +16,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
 from panvoice.line import (
+    SPEAK_INSTRUCTION,
     Answer,
     ApprovalClosed,
     ApprovalOpened,
@@ -35,8 +37,15 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine, list_sessions
+from panvoice.push import default_state_dir
 
 _DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
+_SPEAK_TOOL = {
+    "name": "speak",
+    "description": "Say this to the operator on their phone call: one or two short spoken sentences, first person, no code or paths.",
+    "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
+    "annotations": {"title": "Speak to the operator", "readOnlyHint": True, "openWorldHint": False},
+}
 _WSL_TAILSCALE = Path("/mnt/c/Program Files/Tailscale/tailscale.exe")
 
 
@@ -248,6 +257,62 @@ async def _text(target: Target, role: str) -> int:
     return 0
 
 
+def _speak(text: str) -> str:
+    """POST the text to the daemon's speak endpoint; returns what the tool tells the agent."""
+    session = os.environ.get("PANVOICE_SESSION", "")
+    if not session:
+        raise RuntimeError("not on a PanVoice call (PANVOICE_SESSION is unset)")
+    base = (os.environ.get("PANVOICE_URL") or "http://127.0.0.1:8765").rstrip("/")
+    token = (default_state_dir() / "mcp-token").read_text().strip()
+    req = urllib.request.Request(
+        f"{base}/api/sessions/{urllib.parse.quote(session, safe='')}/speak",
+        data=json.dumps({"text": text}).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=10):
+        return "Spoken."
+
+
+def _mcp_result(msg: dict) -> dict:
+    method, params = msg.get("method"), msg.get("params") or {}
+    if method == "initialize":
+        return {
+            "protocolVersion": params.get("protocolVersion") or "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "panvoice", "version": "0.1.0"},
+            "instructions": SPEAK_INSTRUCTION,
+        }
+    if method == "tools/list":
+        return {"tools": [_SPEAK_TOOL]}
+    if method == "tools/call" and params.get("name") == "speak":
+        try:
+            reply, failed = _speak(str((params.get("arguments") or {}).get("text") or "").strip() or "..."), False
+        except (OSError, RuntimeError) as exc:
+            reply, failed = f"PanVoice could not speak: {exc}", True
+        return {"content": [{"type": "text", "text": reply}], "isError": failed}
+    if method == "ping":
+        return {}
+    raise LookupError(f"method not found: {method}")
+
+
+def _mcp() -> int:
+    """`panvoice mcp`: a stdio MCP server with one tool, speak, for agents PanVoice put on a call."""
+    for line in sys.stdin:
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict) or "id" not in msg:
+            continue  # notifications need no answer
+        try:
+            body = {"result": _mcp_result(msg)}
+        except LookupError as exc:
+            body = {"error": {"code": -32601, "message": str(exc)}}
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], **body}), flush=True)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="panvoice")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -267,7 +332,10 @@ def main() -> int:
     p.add_argument("--no-start", action="store_true", help="skip systemctl daemon-reload and enable")
     p.add_argument("--no-serve", action="store_true", help="skip tailscale serve")
     p.add_argument("--dry-run", action="store_true", help="print actions without writing or running")
+    sub.add_parser("mcp", help="run the PanVoice stdio MCP server")
     args = parser.parse_args()
+    if args.cmd == "mcp":
+        return _mcp()
     if args.cmd == "sessions":
         return asyncio.run(_sessions([None, *(args.host or [])]))
     if args.cmd == "install":
@@ -276,6 +344,7 @@ def main() -> int:
         import uvicorn
         from panvoice.server import create_app
 
+        os.environ["PANVOICE_URL"] = f"http://127.0.0.1:{args.port}"  # where ACP agents' speak tool posts
         uvicorn.run(create_app(), host=args.host, port=args.port, timeout_graceful_shutdown=3)
         return 0
     return asyncio.run(_text(Target(args.session, args.host), args.role))
