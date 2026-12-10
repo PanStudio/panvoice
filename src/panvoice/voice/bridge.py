@@ -35,7 +35,7 @@ from panvoice.line import (
     Phase,
     Said,
 )
-from panvoice.pancode import voice_approvable
+from panvoice.line import voice_approvable
 
 _EMPTY_TURN_GRACE_SECS = 1.5
 
@@ -52,7 +52,7 @@ def build_system_prompt(manifest: Manifest | None) -> str:
             "You are a thin voice relay for your PanCode coding session. "
             "Report only what PanCode actually says or asks; never invent status, tool results, or file contents."
         )
-        caps = manifest.capabilities
+        caps = manifest.commands
         if "say" in caps:
             parts.append(
                 "Use tell_panos to pass the user's instructions, questions, or steering to the coding session."
@@ -170,9 +170,9 @@ class LineBridge:
     def _desired_tools_state(self) -> tuple[bool, bool]:
         if self._closed:
             return (False, False)
-        say_exposed = "say" in self._manifest.capabilities
+        say_exposed = "say" in self._manifest.commands
         # Expose answer_approval only while a voice-approvable approval is open.
-        decide_exposed = "decide" in self._manifest.capabilities and any(
+        decide_exposed = "decide" in self._manifest.commands and any(
             voice_approvable(a) for a in self.pending_approvals.values()
         )
         return (say_exposed, decide_exposed)

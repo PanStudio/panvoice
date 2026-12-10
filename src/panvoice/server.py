@@ -35,7 +35,8 @@ from panvoice.line import (
     Said,
     Target,
 )
-from panvoice.pancode import AttachLine, list_sessions, voice_approvable
+from panvoice.line import voice_approvable
+from panvoice.pancode import AttachLine, list_sessions
 from panvoice.push import PushService
 
 logger = logging.getLogger(__name__)
@@ -497,7 +498,7 @@ def create_app() -> FastAPI:
             "session": entry.key[1],
             "host": entry.key[0],
             "role": entry.line.role,
-            "capabilities": sorted(entry.manifest.capabilities),
+            "commands": sorted(entry.manifest.commands),
         }
 
     @app.get("/api/events")

@@ -13,7 +13,8 @@ from panvoice.line import (
     Said,
     Target,
 )
-from panvoice.pancode import AttachLine, voice_approvable
+from panvoice.line import voice_approvable
+from panvoice.pancode import AttachLine
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -33,7 +34,7 @@ async def test_role_downgrade_and_capabilities():
     try:
         manifest = await pair_line.open()
         assert pair_line.role == "approver"
-        assert manifest == Manifest(capabilities=frozenset({"decide"}))
+        assert manifest == Manifest(commands=frozenset({"decide"}))
     finally:
         await pair_line.close()
 
@@ -41,7 +42,7 @@ async def test_role_downgrade_and_capabilities():
     try:
         manifest = await observer_line.open()
         assert observer_line.role == "observer"
-        assert manifest == Manifest(capabilities=frozenset())
+        assert manifest == Manifest(commands=frozenset())
     finally:
         await observer_line.close()
 

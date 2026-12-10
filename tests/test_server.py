@@ -58,7 +58,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             body = watched.json()
             assert body["session"] == "s1"
             assert body["role"] == "approver"
-            assert body["capabilities"] == ["decide"]
+            assert body["commands"] == ["decide"]
 
             # Give the pump task a moment to consume startup events from fake_pancode
             for _ in range(40):

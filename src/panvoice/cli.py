@@ -10,7 +10,8 @@ import asyncio
 import sys
 
 from panvoice.line import ApprovalClosed, ApprovalOpened, Closed, LineError, Phase, Said, Target
-from panvoice.pancode import AttachLine, list_sessions, voice_approvable
+from panvoice.line import voice_approvable
+from panvoice.pancode import AttachLine, list_sessions
 
 
 async def _sessions(hosts: list[str | None]) -> int:
@@ -31,7 +32,7 @@ async def _text(target: Target, role: str) -> int:
     except LineError as e:
         print(f"attach refused: {e}\nIn the session, run /attach {role} first.", file=sys.stderr)
         return 1
-    print(f"on the line as {line.role}: {', '.join(sorted(manifest.capabilities)) or 'listen only'}", file=sys.stderr)
+    print(f"on the line as {line.role}: {', '.join(sorted(manifest.commands)) or 'listen only'}", file=sys.stderr)
     pending: list[str] = []
 
     async def show() -> None:

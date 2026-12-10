@@ -28,17 +28,9 @@ from panvoice.line import (
     Target,
 )
 
-ROLE_CAPABILITIES = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
-
-# PanCode's action classes (src/domains/safety/action-classifier.ts). A spoken yes
-# answers these; every other class waits for a tap on a screen.
-VOICE_APPROVABLE = frozenset({"read", "write", "execute", "dispatch"})
+ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
-
-
-def voice_approvable(approval: Approval) -> bool:
-    return approval.action_class in VOICE_APPROVABLE
 
 
 def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> list[str]:
@@ -104,7 +96,7 @@ class AttachLine:
         self._reader = asyncio.create_task(self._read())
         hello = await self._hello
         self.role = hello["role"]
-        return Manifest(capabilities=ROLE_CAPABILITIES[self.role])
+        return Manifest(commands=ROLE_COMMANDS[self.role])
 
     async def say(self, text: str) -> str:
         return await self._send({"type": "say", "text": text})
