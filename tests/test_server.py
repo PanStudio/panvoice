@@ -27,7 +27,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
         ("PANVOICE_PANCODE", FAKE_PANCODE), ("PANVOICE_STATE_DIR", str(state_dir)),
         ("PANVOICE_ALLOW", "alice@example.com"), ("PANVOICE_REWATCH_SECS", "0.1"),
         ("FAKE_PANCODE_REPLY", "1"), ("FAKE_PANCODE_EMIT_EVENTS", "1"),
-        ("FAKE_PANCODE_REFUSE_FILE", str(refuse_file)),
+        ("FAKE_PANCODE_REFUSE_FILE", str(refuse_file)), ("FAKE_PANCODE_CEILING", "pair"), ("FAKE_PANCODE_TALK", "1"),
     ):
         monkeypatch.setenv(k, v)
 
@@ -54,7 +54,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             assert sub.status_code == 200 and sub.json() == {"ok": True}
 
             body = (await client.post("/api/watch", json={"session": "s1"})).json()
-            assert body == {"session": "s1", "host": None, "role": "approver", "commands": ["ask", "brief", "decide", "reply"]}
+            assert body == {"session": "s1", "host": None, "role": "pair", "commands": ["ask", "brief", "decide", "interrupt", "reply", "say", "talk"]}
 
             watched_file = state_dir / "watched.json"
             assert stat.S_IMODE(os.stat(watched_file).st_mode) == 0o600
@@ -68,22 +68,26 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             assert [p["kind"] for p in pushed] == ["approval", "question", "run.completed", "run.failed"]
             assert pushed[2]["quiet"] is True and pushed[3]["quiet"] is True
 
-            received = []
+            received, typed = [], None
             async with client.stream("GET", "/api/events") as stream:
                 assert stream.status_code == 200
                 async for line in stream.aiter_lines():
                     if line.startswith("data: "):
                         received.append(json.loads(line[6:]))
                         if len(received) == 2:
+                            # A typed reply goes over talk and streams back as one said event growing per clause.
+                            typed = asyncio.create_task(client.post("/api/sessions/s1/say", json={"text": "hello"}))
+                        if received[-1].get("text") == "All quiet. Tests pass.":
                             break
+            assert (await typed).json() == {"detail": "answered"}
+            said = [(e["text"], e["kind"]) for e in received[2:] if e["type"] == "said" and e.get("talk") == received[-1]["talk"]]
+            assert said == [("All quiet.", "response"), ("All quiet. Tests pass.", "response")]
             ev = received[0]
             assert (ev["type"], ev["session"], ev["request_id"], ev["tool"], ev["action_class"], ev["voice_approvable"]) == (
                 "approval", "s1", "r1", "bash", "git_destructive", False,
             )
             assert (received[1]["type"], received[1]["request_id"]) == ("question", "q1")
 
-            refused = await client.post("/api/sessions/s1/say", json={"text": "hello"})
-            assert refused.status_code == 409 and "cannot say" in refused.json()["detail"]
             assert (await client.post("/api/approvals/r1", json={"allow": True})).json() == {"detail": "answered"}
             assert (await client.post("/api/questions/q1", json={"answers": [{"options": ["main"], "text": ""}]})).json() == {"detail": "answered"}
 

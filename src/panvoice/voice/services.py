@@ -1,6 +1,6 @@
-"""Lemonade OpenAI-compatible STT, LLM, and TTS services plus env configuration."""
+"""Lemonade OpenAI-compatible STT and TTS services plus env configuration."""
 
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 import asyncio
 import os
@@ -12,23 +12,17 @@ import numpy as np
 from loguru import logger
 from openai import APIError, AsyncOpenAI
 
-from pipecat.adapters.llm.services.open_ai_adapter import OpenAILLMInvocationParams
 from pipecat.frames.frames import (
-    DataFrame,
     ErrorFrame,
     Frame,
-    MetricsFrame,
     StartFrame,
     TTSAudioRawFrame,
-    TTSSpeakFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
-from pipecat.metrics.metrics import MetricsData
 from pipecat.processors.frame_processor import FrameDirection
-from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAIRealtimeSTTService
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
@@ -39,7 +33,6 @@ from websockets.protocol import State
 
 DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 DEFAULT_STT_MODEL = "Moonshine-Medium-Streaming"
-DEFAULT_LLM_MODEL = "Gemma-4-26B-A4B-it-MTP-GGUF"
 DEFAULT_TTS_MODEL = "kokoro-v1"
 DEFAULT_TTS_VOICE = "am_michael"
 LEMONADE_STT_SAMPLE_RATE = 16000
@@ -110,7 +103,6 @@ async def sanitize_spoken_text(text: str, _text_type: str = "*") -> str:
 class VoiceSettings:
     lemonade_url: str = DEFAULT_LEMONADE_URL
     stt_model: str = DEFAULT_STT_MODEL
-    llm_model: str = DEFAULT_LLM_MODEL
     tts_model: str = DEFAULT_TTS_MODEL
     tts_voice: str = DEFAULT_TTS_VOICE
 
@@ -119,7 +111,6 @@ class VoiceSettings:
         return cls(
             lemonade_url=os.environ.get("PANVOICE_LEMONADE_URL") or DEFAULT_LEMONADE_URL,
             stt_model=os.environ.get("PANVOICE_STT_MODEL") or DEFAULT_STT_MODEL,
-            llm_model=os.environ.get("PANVOICE_LLM_MODEL") or DEFAULT_LLM_MODEL,
             tts_model=os.environ.get("PANVOICE_TTS_MODEL") or DEFAULT_TTS_MODEL,
             tts_voice=os.environ.get("PANVOICE_TTS_VOICE") or DEFAULT_TTS_VOICE,
         )
@@ -261,113 +252,6 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         await self._handle_transcription_trace(transcript, True)
         if finalized:
             await self._clear_audio_buffer()
-
-
-@dataclass
-class ToolCallStartedDeltaFrame(DataFrame):
-    """Emitted as soon as the first streaming tool-call delta names a tool."""
-
-    tool_name: str
-
-
-class LLMTimingsMetricsData(MetricsData):
-    """Per-completion llama.cpp timing fields reported by Lemonade."""
-
-    prompt_ms: float
-    prompt_n: int = 0
-    cache_n: int = 0
-    predicted_n: int = 0
-    predicted_ms: float = 0.0
-    ttft_ms: float = 0.0
-
-
-class _TimingChunkStream:
-    """Async stream wrapper that captures Lemonade llama.cpp timings and first tool-call deltas."""
-
-    def __init__(self, stream, request_started_at: float, on_timings, on_tool_start) -> None:
-        self._stream = stream
-        self._request_started_at = request_started_at
-        self._on_timings = on_timings
-        self._on_tool_start = on_tool_start
-
-    def __aiter__(self):
-        return self._iterate()
-
-    async def _iterate(self):
-        first_token_at: float | None = None
-        tool_announced = False
-        timings: dict | None = None
-        async for chunk in self._stream:
-            if chunk.choices:
-                delta = chunk.choices[0].delta
-                if delta and (delta.content or delta.tool_calls):
-                    if first_token_at is None:
-                        first_token_at = time.perf_counter()
-                    if not tool_announced and delta.tool_calls:
-                        fn = delta.tool_calls[0].function
-                        if fn and fn.name:
-                            tool_announced = True
-                            await self._on_tool_start(fn.name)
-            extra = getattr(chunk, "model_extra", None)
-            if isinstance(extra, dict) and isinstance(extra.get("timings"), dict):
-                timings = extra["timings"]
-            yield chunk
-        if timings is not None:
-            ttft_ms = (
-                max(0.0, (first_token_at - self._request_started_at) * 1000.0)
-                if first_token_at is not None
-                else 0.0
-            )
-            await self._on_timings(timings, ttft_ms)
-
-    async def close(self) -> None:
-        if hasattr(self._stream, "close"):
-            await self._stream.close()
-
-    async def aclose(self) -> None:
-        if hasattr(self._stream, "aclose"):
-            await self._stream.aclose()
-
-
-class LemonadeLLMService(OpenAILLMService):
-    """OpenAI-compatible LLM service tuned for Lemonade backends."""
-
-    # Called with a tool's name on the call's first streamed token; a phrase it returns is spoken at once,
-    # ahead of the arguments and the tool's own work.
-    tool_ack: Callable[[str], str | None] | None = None
-
-    # FastFlowLM templates reject the OpenAI "developer" role with HTTP 500.
-    supports_developer_role: bool = False
-
-    def build_chat_completion_params(self, params_from_context: OpenAILLMInvocationParams) -> dict:
-        params = super().build_chat_completion_params(params_from_context)
-        # Keep reasoning disabled for low-latency spoken turns across FLM and GGUF models.
-        self._merge_extra_body(params, {"reasoning_effort": "none"})
-        return params
-
-    async def get_chat_completions(self, context):
-        started_at = time.perf_counter()
-        stream = await super().get_chat_completions(context)
-
-        async def _emit_tool_start(tool_name: str) -> None:
-            await self.push_frame(ToolCallStartedDeltaFrame(tool_name=tool_name))
-            if self.tool_ack is not None and (phrase := self.tool_ack(tool_name)):
-                await self.push_frame(TTSSpeakFrame(text=phrase, append_to_context=False))
-
-        async def _emit_timings(timings: dict, ttft_ms: float) -> None:
-            data = LLMTimingsMetricsData(
-                processor=self.name,
-                model=self._settings.model,
-                prompt_ms=float(timings.get("prompt_ms", 0.0)),
-                prompt_n=int(timings.get("prompt_n", 0)),
-                cache_n=int(timings.get("cache_n", 0)),
-                predicted_n=int(timings.get("predicted_n", 0)),
-                predicted_ms=float(timings.get("predicted_ms", 0.0)),
-                ttft_ms=ttft_ms,
-            )
-            await self.push_frame(MetricsFrame(data=[data]))
-
-        return _TimingChunkStream(stream, started_at, _emit_timings, _emit_tool_start)
 
 
 _TTS_SILENCE_THRESHOLD = 200
@@ -533,17 +417,6 @@ def create_stt(settings: VoiceSettings) -> LemonadeRealtimeSTTService:
         base_url=lemonade_realtime_url(settings.lemonade_url),
         model=settings.stt_model,
         language=Language.EN,
-    )
-
-
-def create_llm(settings: VoiceSettings, system_instruction: str) -> LemonadeLLMService:
-    return LemonadeLLMService(
-        api_key=_LEMONADE_API_KEY,
-        base_url=settings.lemonade_url,
-        settings=LemonadeLLMService.Settings(
-            model=settings.llm_model,
-            system_instruction=system_instruction,
-        ),
     )
 
 

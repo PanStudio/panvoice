@@ -2,8 +2,8 @@ import asyncio
 from pathlib import Path
 
 import pytest
-from pipecat.frames.frames import LLMMessagesAppendFrame, LLMSetToolsFrame, TTSSpeakFrame
-from pipecat.services.llm_service import FunctionCallParams
+from pipecat.frames.frames import Frame, InterruptionFrame, LLMContextUserTurnFrame, TTSSpeakFrame
+from pipecat.tests.utils import SleepFrame, run_test
 
 from panvoice.line import (
     Answer,
@@ -15,16 +15,15 @@ from panvoice.line import (
     Manifest,
     ManifestChanged,
     Option,
-    Phase,
     Question,
     QuestionClosed,
     QuestionOpened,
-    Said,
+    TalkDone,
     Target,
     voice_approvable,
 )
 from panvoice.pancode import AttachLine
-from panvoice.voice.bridge import LineBridge, build_system_prompt, format_approval_speech
+from panvoice.voice.bridge import LineBridge, match_option, spoken_gist
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 EXPECTED_INSTRUCTION = "You are the voice of Panos. Relay, do not answer for it."
@@ -105,124 +104,64 @@ async def test_v2_commands_tiering_manifest_changed_and_reply_gate(monkeypatch):
     assert [ev async for ev in events] == [Closed("client left")] and line._proc.returncode == 0
 
 
-@pytest.mark.asyncio
-async def test_bridge_router_behavior():
-    class FakeWorker:
-        def __init__(self) -> None:
-            self.frames: list = []
-
-        async def queue_frame(self, frame) -> None:
-            self.frames.append(frame)
-
-    class FakeLine:
-        target = Target("s1")
-
-        def __init__(self) -> None:
-            self.queue: asyncio.Queue = asyncio.Queue()
-            self.said: list[str] = []
-
-        async def open(self) -> Manifest:
-            return Manifest(commands=frozenset({"brief", "ask", "say", "interrupt", "decide", "reply"}))
-
-        async def brief(self) -> str:
-            return "I'm idle."
-
-        async def ask(self, question: str) -> str:
-            return "Calc has add and subtract."
-
-        async def say(self, text: str) -> str:
-            self.said.append(text)
-            return "turn"
-
-        async def interrupt(self) -> str:
-            return "cancelled"
-
-        async def decide(self, request_id: str, allow: bool) -> str:
-            return "approved" if allow else "denied"
-
-        async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
-            return "answered"
-
-        async def events(self):
-            while True:
-                ev = await self.queue.get()
-                yield ev
-                if isinstance(ev, Closed):
-                    return
-
-        async def close(self) -> None:
-            pass
-
-    line = FakeLine()
-    manifest = Manifest(
-        commands=frozenset({"brief", "ask", "say", "interrupt", "decide", "reply"}),
-        instruction=EXPECTED_INSTRUCTION,
-    )
-    assert EXPECTED_INSTRUCTION in build_system_prompt(manifest)
-    assert "git destructive" in format_approval_speech(Approval("r1", "bash", "git_destructive", "git reset --hard"))
-
+async def _call(line: AttachLine, *turns: str | Frame) -> list[str]:
+    """Speak turns into a running bridge after the call's opening; returns everything the bridge spoke."""
+    manifest = await line.open()
     bridge = LineBridge(line, manifest)
-    assert [t.name for t in bridge.build_tools().standard_tools] == ["brief", "ask", "say", "interrupt"]
-    worker = FakeWorker()
-    bridge.start(worker)
-    await asyncio.sleep(0.05)
+    asyncio.get_running_loop().call_later(0.2, bridge.start)
+    frames: list[Frame] = [SleepFrame(0.6)]
+    for turn in turns:
+        frames += [turn if isinstance(turn, Frame) else LLMContextUserTurnFrame(text=turn, timestamp=""), SleepFrame(0.4)]
+    try:
+        down, _ = await run_test(bridge, frames_to_send=frames)
+    finally:
+        await line.close()
+    return [f.text for f in down if isinstance(f, TTSSpeakFrame)]
 
-    # Opening brief is spoken verbatim; unsolicited response is ignored.
-    assert any(isinstance(f, TTSSpeakFrame) and f.text == "I'm idle." for f in worker.frames)
-    worker.frames.clear()
-    await line.queue.put(Said(text="Long screen markdown output", kind="response"))
-    await asyncio.sleep(0.05)
-    assert not any(isinstance(f, TTSSpeakFrame) for f in worker.frames)
 
-    results = []
+@pytest.mark.asyncio
+async def test_router_talk_cards_options_and_barge_in(monkeypatch):
+    for key, value in (("FAKE_PANCODE_CEILING", "pair"), ("FAKE_PANCODE_REPLY", "1"), ("FAKE_PANCODE_TALK", "1")):
+        monkeypatch.setenv(key, value)
+    spoken = await _call(
+        AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE),
+        "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(),
+    )
+    assert spoken == [
+        # The open cards, once each; the replayed response and a delta for an unknown talk stay silent.
+        "Approval needed for bash, git destructive: git reset --hard. Discards local changes. Please tap Approve or Deny on your screen.",
+        "Which branch should I target? Options: main, dev.",
+        # A yes never decides a card that needs a tap.
+        "That one needs a tap on your screen. Please tap Approve or Deny.",
+        "Sent.",
+        "All quiet.", "Tests pass.",
+        "Approval needed for bash, execute: run the tests. Say yes to approve or no to deny.",
+        "All quiet.", "Tests pass.",
+        "Approved.",
+        # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
+        "Let me check.",
+        "The steered turn is done.",
+    ]
 
-    async def cb(result, *, properties=None):
-        results.append((result, properties))
 
-    def _params(name: str, cid: str, args: dict) -> FunctionCallParams:
-        return FunctionCallParams(name, cid, args, None, worker, None, cb)
+@pytest.mark.asyncio
+async def test_router_say_fallback_and_talk_errors(monkeypatch):
+    monkeypatch.setenv("FAKE_PANCODE_CEILING", "pair")
+    spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests")
+    assert spoken[1:] == ["On it.", "All 8 tests passed."]
+    assert spoken_gist("Fixed it in `calc.py`:\n```diff\n-a\n+b\n```") == "Fixed it in."
+    assert match_option("the second one", Question("Pick?", options=(Option("Add"), Option("Subtract")))) == "Subtract"
+    assert match_option("subtrack", Question("Pick?", options=(Option("Add"), Option("Subtract")))) == "Subtract"
 
-    # ask speaks verbatim with run_llm=False.
-    await bridge._handle_ask(_params("ask", "tc1", {"question": "what is in calc?"}))
-    assert any(isinstance(f, TTSSpeakFrame) and f.text == "Calc has add and subtract." for f in worker.frames)
-    assert results[-1][1].run_llm is False
-
-    # say speaks response verbatim, while screen-register Said is summarized (run_llm=True) and never spoken verbatim.
-    worker.frames.clear()
-    await bridge._handle_say(_params("say", "tc2", {"text": "run pytest"}))
-    assert any(isinstance(f, TTSSpeakFrame) and f.append_to_context is False for f in worker.frames)
-    worker.frames.clear()
-    for ev in (Phase("preparing"), Phase("idle"), Phase("streaming"), Said("", "response"), Said("All 8 tests passed.", "response"), Phase("idle")):
-        await line.queue.put(ev)
-    await asyncio.sleep(0.05)
-    assert [f.text for f in worker.frames if isinstance(f, TTSSpeakFrame)] == ["All 8 tests passed."]
-
-    worker.frames.clear()
-    await bridge._handle_say(_params("say", "tc2b", {"text": "inspect diff"}))
-    worker.frames.clear()
-    await line.queue.put(Said("```diff\n-a\n+b\n```", "screen"))
-    await line.queue.put(Phase("idle"))
-    await asyncio.sleep(0.05)
-    assert not any(isinstance(f, TTSSpeakFrame) for f in worker.frames)
-    assert any(isinstance(f, LLMMessagesAppendFrame) and f.run_llm for f in worker.frames)
-
-    # Non-voice-approvable approval never exposes approve and handler rejects it; voice-approvable appends approve last.
-    worker.frames.clear()
-    await line.queue.put(ApprovalOpened(Approval("r1", "bash", "git_destructive", "reset")))
-    await asyncio.sleep(0.05)
-    assert not any(isinstance(f, LLMSetToolsFrame) for f in worker.frames)
-    await bridge._handle_approve(_params("approve", "tc_deny", {"request_id": "r1", "allow": True}))
-    assert results[-1][0].get("allowed_by_voice") is False
-
-    await line.queue.put(QuestionOpened("q1", (Question("Branch?", options=(Option("main"),)),)))
-    await line.queue.put(ApprovalOpened(Approval("r2", "bash", "execute", "run tests")))
-    await asyncio.sleep(0.05)
-    tool_frames = [f for f in worker.frames if isinstance(f, LLMSetToolsFrame)]
-    assert [t.name for t in tool_frames[-1].tools.standard_tools] == ["brief", "ask", "say", "interrupt", "answer_question", "approve"]
-
-    # While a question is open, say refuses usefully without touching the wire.
-    worker.frames.clear()
-    await bridge._handle_say(_params("say", "tc3", {"text": "do something"}))
-    assert any(isinstance(f, TTSSpeakFrame) and "question" in f.text.lower() for f in worker.frames)
-    assert len(line.said) == 2
-    await bridge.stop()
+    monkeypatch.setenv("FAKE_PANCODE_TALK", "1")
+    line = AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE)
+    try:
+        await line.open()
+        with pytest.raises(LineError, match="talk failed"):
+            [clause async for clause in await line.talk("fail", "text")]
+        talk = await line.talk("hi", "text")
+        assert [clause async for clause in talk] == ["All quiet.", "Tests pass."]
+        assert await talk.done == TalkDone("All quiet. Tests pass.", "answered")
+        assert not line._talks
+    finally:
+        await line.close()

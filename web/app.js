@@ -573,13 +573,20 @@ function handleEvent(ev) {
   const replayed =
     (ev.type === "approval" && ev.request_id && state.approvals.has(ev.request_id)) ||
     (ev.type === "question" && ev.request_id && state.questions.has(ev.request_id));
-  if (!replayed) {
+  // A streamed talk reply arrives as one said event per clause, each carrying the whole reply so far.
+  const sameTalk = (m) => ev.talk && m.talk === ev.talk;
+  const streamed = ev.type === "said" && state.feed.find(sameTalk);
+  if (streamed) streamed.text = ev.text;
+  else if (!replayed) {
     state.feed.unshift(ev);
     if (state.feed.length > MAX_FEED_ITEMS) state.feed.length = MAX_FEED_ITEMS;
   }
 
   if (ev.type === "said" && ev.session) {
-    getThread(ev.session).push({ role: "panos", kind: ev.kind, text: ev.text, ts: ev.ts });
+    const thread = getThread(ev.session);
+    const prev = thread.find(sameTalk);
+    if (prev) prev.text = ev.text;
+    else thread.push({ role: "panos", kind: ev.kind, text: ev.text, ts: ev.ts, talk: ev.talk });
   } else if (ev.type === "phase" && ev.session) {
     getMeta(ev.session).phase = ev.phase;
   } else if (ev.type === "approval" && ev.request_id) {

@@ -1,19 +1,20 @@
 """The line: PanVoice's one contract with a coding agent.
 
 A line connects a call, a text thread or the inbox to one agent session. The
-agent describes itself in the Manifest it returns from open(); the front-agent
-builds its tools from that manifest, so a command a line lacks never becomes a
-tool. A line raises LineError for a command its manifest does not list. The
-PanCode line (pancode.py) and the ACP line for Claude Code and Codex implement
-the same protocol.
+agent describes itself in the Manifest it returns from open(); the call
+routes speech by that manifest, so a command a line lacks is never sent. A line
+raises LineError for a command its manifest does not list. The PanCode line
+(pancode.py) and the ACP line for Claude Code and Codex implement the same
+protocol.
 """
 
-from collections.abc import AsyncIterator, Mapping
+import asyncio
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 # What a line can accept. A manifest lists the subset this session admits now.
-COMMANDS = frozenset({"say", "ask", "brief", "interrupt", "decide", "reply"})
+COMMANDS = frozenset({"say", "talk", "ask", "brief", "interrupt", "decide", "reply"})
 
 # PanCode's action classes (pancode src/domains/safety/action-classifier.ts:47). A spoken
 # yes answers these; every other class, unknown included, waits for a tap on a screen.
@@ -82,7 +83,7 @@ class Said:
     """A transcript block worth relaying.
 
     kind "response" is the agent's answer written for the ear and is spoken as is; "screen" is an
-    answer written for a screen, which the front-agent summarizes; "note" is never spoken.
+    answer written for a screen, of which a call speaks only a cleaned first sentence; "note" is never spoken.
     """
 
     text: str
@@ -163,11 +164,70 @@ class LineError(RuntimeError):
     """The agent refused a command; the message is the agent's own reason."""
 
 
+@dataclass(frozen=True)
+class TalkDone:
+    text: str  # the whole reply; it wins over the joined clauses
+    action: str  # "answered", or "steered" when the agent handed the work to its main loop
+    turn_id: str = ""  # the steered turn, whose answer later arrives as a Said "response"
+
+
+class Talk:
+    """One talk exchange. Iterate it for reply clauses as they stream; done resolves to TalkDone or LineError.
+
+    cancel() ends the clauses at once. done still resolves afterwards, because a steer sent before the
+    cancel stands and its answer is still owed.
+    """
+
+    def __init__(self, talk_id: str, send_cancel: Callable[[], Awaitable[None]]) -> None:
+        self.id = talk_id
+        self.done: asyncio.Future[TalkDone] = asyncio.get_running_loop().create_future()
+        self._clauses: asyncio.Queue[str | None] = asyncio.Queue()
+        self._send_cancel = send_cancel
+        self._streamed = self._cancelled = False
+
+    def feed(self, clause: str) -> None:
+        if clause and not self._cancelled:
+            self._streamed = True
+            self._clauses.put_nowait(clause)
+
+    def finish(self, outcome: TalkDone | LineError) -> None:
+        if isinstance(outcome, LineError):
+            self.done.set_exception(outcome)
+        else:
+            if not self._streamed:
+                self.feed(outcome.text)
+            self.done.set_result(outcome)
+        self._clauses.put_nowait(None)
+
+    async def cancel(self) -> None:
+        if self._cancelled or self.done.done():
+            return
+        self._cancelled = True
+        self._clauses.put_nowait(None)
+        try:
+            await self._send_cancel()
+        except (LineError, OSError):
+            pass  # the line is gone, so its close finishes this talk
+
+    def __aiter__(self) -> "Talk":
+        return self
+
+    async def __anext__(self) -> str:
+        # A clause dequeued just as the caller cancelled is stale, so it is dropped too.
+        if (clause := await self._clauses.get()) is not None and not self._cancelled:
+            return clause
+        self._clauses.put_nowait(None)
+        if not self._cancelled and self.done.done() and (exc := self.done.exception()) is not None:
+            raise exc
+        raise StopAsyncIteration
+
+
 class Line(Protocol):
     target: Target
 
     async def open(self) -> Manifest: ...
     async def say(self, text: str) -> str: ...  # an instruction; returns the agent's ack, the answer arrives as Said
+    async def talk(self, text: str, channel: str) -> Talk: ...  # channel "voice" or "text"; only where listed
     async def ask(self, question: str) -> str: ...  # a side question; returns the answer, written for the ear
     async def brief(self) -> str: ...  # short spoken status, no model call where the agent can avoid one
     async def interrupt(self) -> str: ...

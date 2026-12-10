@@ -486,7 +486,17 @@ class WatchHub:
     async def say(self, session: str, text: str, host: str | None = None) -> str:
         if (entry := self._find_entry(session, host)) is None:
             raise KeyError(f"session {session!r} is not watched")
-        return await entry.line.say(text)
+        if "talk" not in entry.manifest.commands:
+            return await entry.line.say(text)
+        # A typed talk streams into the thread as one said event that grows clause by clause.
+        talk = await entry.line.talk(text, "text")
+        said, reply = {"type": "said", "session": session, "host": entry.key[0], "kind": "response", "talk": talk.id}, ""
+        async for clause in talk:
+            reply = f"{reply} {clause}".lstrip()
+            self._broadcast({**said, "text": reply})
+        if (done := await talk.done).text != reply:
+            self._broadcast({**said, "text": done.text})
+        return done.action
 
     async def decide(self, request_id: str, allow: bool) -> str:
         key = self._approvals.get(request_id)

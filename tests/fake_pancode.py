@@ -14,7 +14,7 @@ def _commands_for(role: str, include_reply: bool) -> list[str]:
     if ROLE_RANK[role] >= ROLE_RANK["approver"]:
         cmds.extend(["ask", "approve", "deny", *(["reply"] if include_reply else [])])
     if role == "pair":
-        cmds.extend(["say", "interrupt"])
+        cmds.extend(["say", "interrupt", *(["talk"] if os.environ.get("FAKE_PANCODE_TALK") == "1" else [])])
     return [*cmds, "bye"]
 
 
@@ -54,6 +54,7 @@ def main() -> int:
         hello["manifest"] = {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}
     out(hello)
     out({"type": "replay", "blocks": [], "omitted": 0})
+    out({"type": "talk.delta", "id": "stray", "text": "Never spoken."})
     out({"type": "status", "status": {"phase": "streaming"}})
     out({"type": "block", "block": {"kind": "tool", "name": "bash", "args": "ls", "viaGateway": False}})
     out({"type": "block", "block": {"kind": "response", "text": "Tests are running.", "reasoning": False, "model": "m"}})
@@ -82,12 +83,34 @@ def main() -> int:
                 out({"type": "answer", "status": "answered", "text": f"Answer: {cmd['question']}", "truncated": False})
         elif t == "interrupt" and protocol >= 2:
             out({"type": "ok", "command": "interrupt", "detail": "cancelled"} if granted == "pair" else {"type": "error", "code": "forbidden", "message": "your role cannot interrupt", "command": "interrupt"})
+        elif t == "talk":
+            # "hold" streams one clause and waits for talk.cancel; "card" opens a voice-approvable approval.
+            tid, text = cmd["id"], cmd["text"]
+            if text == "fail":
+                out({"type": "error", "id": tid, "code": "talk-failed", "message": "talk failed"})
+            elif text == "hold":
+                out({"type": "talk.delta", "id": tid, "text": "Let me check."})
+            else:
+                if text == "card":
+                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "bash", "actionClass": "execute", "reason": "run the tests", "consequence": []}})
+                clauses = ["All quiet.", "Tests pass."]
+                for clause in clauses:
+                    out({"type": "talk.delta", "id": tid, "text": clause})
+                out({"type": "talk.done", "id": tid, "text": " ".join(clauses), "action": "answered"})
+        elif t == "talk.cancel":
+            out({"type": "talk.done", "id": cmd["id"], "text": "Let me check.", "action": "steered", "turnId": "turn-9"})
+            out({"type": "status", "status": {"phase": "streaming"}})
+            out({"type": "block", "block": {"kind": "response", "text": "The steered turn is done.", "reasoning": False, "model": "m"}})
+            out({"type": "status", "status": {"phase": "idle"}})
         elif t == "say":
             if granted != "pair":
                 out({"type": "error", "code": "forbidden", "message": "your role cannot say", "command": "say"})
             else:
                 out({"type": "ok", "command": "say", "detail": "turn"})
-                if cmd["text"] == "downgrade" and protocol >= 2:
+                if cmd["text"] == "run tests":
+                    out({"type": "block", "block": {"kind": "response", "text": "All 8 tests passed.", "reasoning": False, "model": "m"}})
+                    out({"type": "status", "status": {"phase": "idle"}})
+                elif cmd["text"] == "downgrade" and protocol >= 2:
                     granted = "observer"
                     out({"type": "role", "role": granted, "manifest": {"commands": _commands_for(granted, include_reply), "instruction": INSTRUCTION}})
                 elif cmd["text"] == "close_me":

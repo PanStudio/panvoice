@@ -15,6 +15,7 @@ import shlex
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from panvoice.line import (
     COMMANDS,
@@ -34,6 +35,8 @@ from panvoice.line import (
     QuestionOpened,
     RunEvent,
     Said,
+    Talk,
+    TalkDone,
     Target,
 )
 
@@ -129,6 +132,7 @@ class AttachLine:
         self._proc: asyncio.subprocess.Process | None = None
         self._events: asyncio.Queue[LineEvent] = asyncio.Queue()
         self._replies: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        self._talks: dict[str, Talk] = {}  # registered until their terminal talk.done or error
         self._hello: asyncio.Future[dict[str, Any]] | None = None
         self._reader: asyncio.Task[None] | None = None
         self._closed = False
@@ -137,6 +141,7 @@ class AttachLine:
         self._closed = False
         self._events = asyncio.Queue()
         self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")}
+        self._talks = {}
         self._proc = await asyncio.create_subprocess_exec(
             *command(self.target.host, args, self._pancode),
             stdin=asyncio.subprocess.PIPE,
@@ -170,6 +175,18 @@ class AttachLine:
     async def say(self, text: str) -> str:
         self._require("say")
         return (await self._send({"type": "say", "text": text}))["detail"]
+
+    async def talk(self, text: str, channel: str) -> Talk:
+        self._require("talk")
+        talk_id = uuid4().hex[:12]  # unique across lines and restarts, so the PWA keys a streamed reply by it
+        talk = Talk(talk_id, lambda: self._write({"type": "talk.cancel", "id": talk_id}))
+        self._talks[talk_id] = talk
+        try:
+            await self._write({"type": "talk", "id": talk_id, "text": text, "channel": channel})
+        except LineError:
+            del self._talks[talk_id]
+            raise
+        return talk
 
     async def ask(self, question: str) -> str:
         self._require("ask")
@@ -221,11 +238,14 @@ class AttachLine:
             self._proc.kill()
             await self._proc.wait()
 
-    async def _send(self, cmd: dict[str, Any]) -> dict[str, Any]:
+    async def _write(self, cmd: dict[str, Any]) -> None:
         if self._closed or self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
             raise LineError("line is closed")
         self._proc.stdin.write((json.dumps({"v": self._version, **cmd}) + "\n").encode())
         await self._proc.stdin.drain()
+
+    async def _send(self, cmd: dict[str, Any]) -> dict[str, Any]:
+        await self._write(cmd)
         reply = await self._replies[cmd["type"]].get()
         if reply.get("type") == "error":
             raise LineError(reply["message"])
@@ -245,6 +265,13 @@ class AttachLine:
                     self.role = raw["role"]
                     self._manifest = _manifest_from_wire(raw)
                     self._events.put_nowait(ManifestChanged(self._manifest))
+                case "talk.delta" if raw.get("id") in self._talks:
+                    self._talks[raw["id"]].feed(raw["text"])
+                case "talk.done" if raw.get("id") in self._talks:
+                    done = TalkDone(raw.get("text", ""), raw.get("action", "answered"), raw.get("turnId") or "")
+                    self._talks.pop(raw["id"]).finish(done)
+                case "error" if raw.get("id") in self._talks:
+                    self._talks.pop(raw["id"]).finish(LineError(raw["message"]))
                 case "brief":
                     self._replies["brief"].put_nowait(raw)
                 case "answer":
@@ -265,5 +292,8 @@ class AttachLine:
             self._hello.set_exception(LineError(reason))
         for queue in self._replies.values():
             queue.put_nowait({"type": "error", "message": reason})
+        for talk in self._talks.values():
+            talk.finish(LineError(reason))
+        self._talks.clear()
         if not closed_sent:
             self._events.put_nowait(Closed(reason))
