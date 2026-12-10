@@ -10,6 +10,7 @@ output sample) for each utterance.
 import argparse
 import asyncio
 import fractions
+import json
 import sys
 import time
 import wave
@@ -244,7 +245,7 @@ async def run_headless_call(
 
     # Audio transceiver must be index 0 to match Pipecat SmallWebRTCConnection.
     pc.addTrack(mic)
-    pc.createDataChannel("chat")
+    dc = pc.createDataChannel("chat")
 
     @pc.on("track")
     def on_track(track):
@@ -324,6 +325,12 @@ async def run_headless_call(
     finally:
         mic.stop()
         await recorder.stop()
+        if dc.readyState == "open":
+            try:
+                dc.send(json.dumps({"type": "hangup"}))
+                await asyncio.sleep(0.08)
+            except Exception:
+                pass
         await pc.close()
         total_samples = recorder.write_wav(out_path)
         duration_s = total_samples / SAMPLE_RATE
