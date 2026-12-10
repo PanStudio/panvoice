@@ -236,10 +236,24 @@ class PanosTTSService(TTSService):
             _PHRASE_CACHE[key] = bytes(captured)
 
 
-def create_tts(settings: VoiceSettings) -> PanosTTSService:
+def _choice() -> tuple[str, str]:
     engine = os.environ.get("PANVOICE_TTS_ENGINE") or "pocket"
     if engine not in DEFAULT_VOICES:
         logger.warning("Unknown PANVOICE_TTS_ENGINE {!r}; using pocket", engine)
         engine = "pocket"
-    voice = os.environ.get("PANVOICE_TTS_VOICE") or DEFAULT_VOICES[engine]
+    return engine, os.environ.get("PANVOICE_TTS_VOICE") or DEFAULT_VOICES[engine]
+
+
+def preload() -> None:
+    """Load the call voice now, so the first call after a daemon start does not wait seconds for it."""
+    engine, voice = _choice()
+    if engine == "pocket":
+        try:
+            _pocket(voice)
+        except Exception as exc:
+            logger.warning("Pocket TTS preload failed ({}); calls will fall back to Kokoro", exc)
+
+
+def create_tts(settings: VoiceSettings) -> PanosTTSService:
+    engine, voice = _choice()
     return PanosTTSService(engine=engine, voice=voice, lemonade_url=settings.lemonade_url)
