@@ -19,9 +19,13 @@ Pre-release. What works today:
 
 ```bash
 uv tool install git+https://github.com/PanStudio/panvoice
-panvoice sessions --host blade         # live PanCode sessions here and on blade
-panvoice text <session-id> --host blade
+panvoice install
+# open https://<machine>.<tailnet>.ts.net on your phone
 ```
+
+`panvoice install` writes the daemon environment file and systemd user unit,
+checks local prerequisites, starts the service, and exposes it over Tailscale
+Serve.
 
 `panvoice text` opens a text thread on a session's line from your terminal.
 In the PanCode session, run `/attach pair` first: that is how a session

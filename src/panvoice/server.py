@@ -132,6 +132,9 @@ def _default_web_dir() -> Path:
     env_dir = os.environ.get("PANVOICE_WEB_DIR")
     if env_dir:
         return Path(env_dir)
+    packaged = Path(__file__).resolve().parent / "web"
+    if packaged.is_dir():
+        return packaged
     return Path(__file__).resolve().parents[2] / "web"
 
 
