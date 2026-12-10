@@ -11,7 +11,7 @@ import time
 from pipecat.audio.turn.smart_turn.base_smart_turn import SmartTurnParams
 from pipecat.audio.turn.smart_turn.local_smart_turn_v3 import LocalSmartTurnAnalyzerV3
 from pipecat.audio.vad.silero import SileroVADAnalyzer
-from pipecat.audio.vad.vad_analyzer import VADParams
+from pipecat.audio.vad.vad_analyzer import VADAnalyzer, VADParams, VADState
 from pipecat.frames.frames import VADUserStoppedSpeakingFrame
 from pipecat.processors.aggregators.llm_response_universal import LLMUserAggregatorParams
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
@@ -99,11 +99,14 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
     that promises more ("on the", "and", "um"), the stop waits until hold_secs after the speaker
     went quiet; speaking again inside that window keeps the turn open. A turn whose speech the
     recognizer finalized as empty, or never transcribed before the STT safety net, ends then
-    instead of stalling for the 5 s turn timeout.
+    instead of stalling for the 5 s turn timeout. A stop that falls while the VAD already hears
+    speech it has not yet confirmed waits for it: confirmed speech keeps the turn open, a false start
+    ends it. After a finished sentence the VAD is quiet, so this costs nothing.
     """
 
-    def __init__(self, *, hold_secs: float = 1.5, **kwargs):
+    def __init__(self, *, vad: VADAnalyzer, hold_secs: float = 1.5, **kwargs):
         super().__init__(**kwargs)
+        self._vad = vad
         self._hold_secs = hold_secs
         self._quiet_since = 0.0
         self._hold_task: asyncio.Task | None = None
@@ -128,29 +131,38 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
         else:
             await super()._maybe_report_user_turn_stopped()
 
+    def _voice_rising(self) -> bool:
+        # Pipecat exposes no public VAD state; STARTING is speech heard but not yet confirmed.
+        return self._vad._vad_state in (VADState.STARTING, VADState.SPEAKING)
+
     async def report_user_turn_stopped(self, **kwargs):
         if self._hold_task is not None:
             return
-        wait = self._quiet_since + self._hold_secs - time.monotonic()
-        if wait > 0 and ends_mid_thought(self._text):
+        wait = self._quiet_since + self._hold_secs - time.monotonic() if ends_mid_thought(self._text) else 0
+        if wait > 0 or self._voice_rising():
             self._hold_task = self.task_manager.create_task(self._release(wait, kwargs), f"{self}::hold")
             return
         await super().report_user_turn_stopped(**kwargs)
 
     async def _release(self, wait: float, kwargs: dict):
+        # Speech the VAD confirms meanwhile cancels this task through _discard_pending_end_of_turn.
         await asyncio.sleep(wait)
+        while self._voice_rising():
+            await asyncio.sleep(0.02)
         self._hold_task = None
         await super().report_user_turn_stopped(**kwargs)
 
 
 def user_turn_params() -> LLMUserAggregatorParams:
     """VAD, end-of-turn and empty-turn settings for the caller's side of a call."""
+    vad = SileroVADAnalyzer(params=VADParams(stop_secs=0.2))
     return LLMUserAggregatorParams(
-        vad_analyzer=SileroVADAnalyzer(params=VADParams(stop_secs=0.2)),
+        vad_analyzer=vad,
         user_turn_strategies=UserTurnStrategies(
             stop=[
                 MidThoughtHoldStopStrategy(
-                    turn_analyzer=LocalSmartTurnAnalyzerV3(cpu_count=2, params=SmartTurnParams(stop_secs=1.5))
+                    vad=vad,
+                    turn_analyzer=LocalSmartTurnAnalyzerV3(cpu_count=2, params=SmartTurnParams(stop_secs=1.5)),
                 )
             ]
         ),

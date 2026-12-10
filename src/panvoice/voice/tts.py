@@ -4,6 +4,7 @@ PANVOICE_TTS_ENGINE picks the engine (pocket, phonon or kokoro) and PANVOICE_TTS
 """
 
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from contextlib import closing
 from functools import cache
 import asyncio
 import os
@@ -30,11 +31,14 @@ from panvoice.voice.services import (
 # Measured winners (UTMOS, round-trip WER, first audio): Pocket int8 "jane", Phonon q8 "Hadley", Kokoro "af_heart".
 DEFAULT_VOICES = {"pocket": "jane", "phonon": "Hadley", "kokoro": "af_heart"}
 _KOKORO_MODEL = "kokoro-v1"
-_THREADS = 4
+_POCKET_THREADS = 4
+_PHONON_THREADS = 2  # first audio 39 to 42 ms median against 33 to 37 ms on 4, for half the cores
 
 _SILENCE_THRESHOLD = 200
 _PRE_ROLL_BYTES = LEMONADE_TTS_SAMPLE_RATE * 2 * 40 // 1000  # 40 ms keeps soft onsets like "s" and "h"
 _CACHE_MAX_CHARS = 32
+# Phonon's take of a line follows its seed. Seed 10 gave the cached acks their best worst-case take (stack lane, UTMOS).
+_PHRASE_SEED = 10
 _CACHE_MAX_ENTRIES = 32
 _PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.", "Panos here. What do you need?")
 _PHRASE_CACHE: dict[tuple[str, str, str], bytes] = {}
@@ -101,7 +105,7 @@ def _pocket_model():
     from pocket_tts import TTSModel
 
     warnings.filterwarnings("ignore", message="torch.quantize_per_tensor")
-    torch.set_num_threads(_THREADS)
+    torch.set_num_threads(_POCKET_THREADS)
     return TTSModel.load_model(quantize=True)
 
 
@@ -115,7 +119,7 @@ def _pocket_voice(voice: str) -> Synth:
 def _phonon_model():
     import ptts
 
-    ptts.set_num_threads(_THREADS)
+    ptts.set_num_threads(_PHONON_THREADS)
     return ptts.TTS(ptts.DEFAULT_MODEL, lang="en", quant="q8")
 
 
@@ -123,7 +127,8 @@ def _phonon_voice(voice: str) -> Synth:
     model = _phonon_model()
 
     def synth(text: str, stop: threading.Event) -> Iterator[np.ndarray]:
-        with model.stream(text, voice=voice) as audio:  # leaving the block stops Phonon's workers
+        seed = _PHRASE_SEED if len(text) <= _CACHE_MAX_CHARS else None
+        with model.stream(text, voice=voice, seed=seed) as audio:  # leaving the block stops Phonon's workers
             for chunk in audio:
                 if stop.is_set():
                     return
@@ -201,8 +206,9 @@ class PanosTTSService(TTSService):
         def produce() -> None:
             item: Exception | None = None
             try:
-                with _LOCK:
-                    for chunk in synth(text, stop):
+                # Closing the chunks under the lock ends an interrupted stream before the next line starts.
+                with _LOCK, closing(synth(text, stop)) as chunks:
+                    for chunk in chunks:
                         loop.call_soon_threadsafe(queue.put_nowait, _pcm(chunk))
             except Exception as exc:
                 item = exc
