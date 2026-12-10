@@ -12,6 +12,7 @@ dependencies = [
     "httpx>=0.28",
     "pipecat-ai[openai,silero,webrtc]>=1.18,<2",
     "pocket-tts>=4.0.1",
+    "ptts>=0.8.4",
     "pywebpush>=2",
     "torch>=2.5",
     "uvicorn[standard]>=0.32",

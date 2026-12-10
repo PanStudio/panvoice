@@ -1,7 +1,10 @@
 """When the founder's turn ends: Smart Turn acoustics, a transcript that must not end mid-thought,
 and spoken code vocabulary put back into written form."""
 
+from collections.abc import Callable
+from pathlib import Path
 import asyncio
+import os
 import re
 import time
 
@@ -14,6 +17,10 @@ from pipecat.processors.aggregators.llm_response_universal import LLMUserAggrega
 from pipecat.turns.empty_user_turn import EmptyUserTurnConfig
 from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
+
+from panvoice import acp
+from panvoice.line import LineError, Target
+from panvoice.pancode import list_sessions
 
 # A transcript whose last word is one of these promises more words: the speaker is mid-thought.
 _MID_THOUGHT = frozenset(
@@ -37,6 +44,38 @@ _VOCABULARY = (
     (re.compile(r"\b(\w+)(?:\s*\.\s*|\s+dot\s+)(?:python|py|pi|pie|pipe)\b|\b(\w+)\s+(?:py|pipe)\b", re.I), r"\1\2.py"),
     (re.compile(r"\b(\w+)\s+dot\s+(js|ts|tsx|json|md|toml|yaml|sh|txt)\b", re.I), r"\1.\2"),
 )
+
+
+def _file_key(name: str) -> str:
+    return re.sub(r"[\s_-]+", "_", name.lower())
+
+
+async def session_files(target: Target) -> Callable[[str], str]:
+    """Rewrite the session's own Python files spoken as words ("test calc pi") as their names (test_calc.py).
+
+    Only .py files at the top of the session's local working directory or one level down, and inside it, count,
+    so "the value of pi" stays. The directory is listed, never read.
+    """
+    names: dict[str, str] = {}
+    try:
+        if target.host is None:
+            if target.agent == "pancode":
+                listed = await list_sessions(pancode=os.environ.get("PANVOICE_PANCODE") or "pancode")
+            else:
+                listed = acp.list_active_sessions()
+            cwd = next((s.get("cwd") for s in listed if target.session_id in (s.get("id"), s.get("session_id"))), None)
+            root = Path(cwd).resolve() if cwd else None
+            if root is not None:
+                for path in (*root.glob("*.py"), *root.glob("*/*.py")):
+                    if path.resolve().is_relative_to(root):
+                        names[_file_key(path.stem)] = path.stem
+    except (LineError, OSError, ValueError):
+        pass
+    if not names:
+        return lambda text: text
+    spoken = "|".join(r"[\s_-]+".join(map(re.escape, re.split(r"[_-]+", stem))) for stem in sorted(names.values(), key=len, reverse=True))
+    pattern = re.compile(rf"\b({spoken})(?:\s*\.\s*|\s+dot\s+|\s+)(?:python|py|pi|pie|pipe)\b", re.I)
+    return lambda text: pattern.sub(lambda m: f"{names[_file_key(m[1])]}.py", text)
 
 
 def ends_mid_thought(text: str) -> bool:

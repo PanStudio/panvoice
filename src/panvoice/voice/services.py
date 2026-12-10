@@ -1,5 +1,6 @@
 """Lemonade speech-to-text services plus env configuration."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import os
 import re
@@ -9,6 +10,7 @@ from loguru import logger
 
 from pipecat.frames.frames import (
     Frame,
+    StartFrame,
     TranscriptionFinalizedFrame,
     TranscriptionFrame,
     VADUserStartedSpeakingFrame,
@@ -22,7 +24,8 @@ from pipecat.utils.time import time_now_iso8601
 from pipecat.utils.types import assert_given
 from websockets.protocol import State
 
-from panvoice.voice.turns import fix_vocabulary
+from panvoice.line import Target
+from panvoice.voice.turns import fix_vocabulary, session_files
 
 DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 LEMONADE_STT_SAMPLE_RATE = 16000
@@ -113,6 +116,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         model: str,
         api_key: str = _LEMONADE_API_KEY,
         language: Language = Language.EN,
+        target: Target | None = None,
         **kwargs,
     ):
         super().__init__(
@@ -129,6 +133,16 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         )
         self._vad_speaking = False
         self._awaiting_final = False
+        self._target = target
+        self._session_files: Callable[[str], str] = lambda text: text
+
+    async def start(self, frame: StartFrame):
+        await super().start(frame)
+        if self._target is not None:
+            self.create_task(self._learn_session_files(self._target), "session-files")
+
+    async def _learn_session_files(self, target: Target):
+        self._session_files = await session_files(target)
 
     @property
     def send_sample_rate(self) -> int:
@@ -207,7 +221,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
         finalized, self._awaiting_final = self._awaiting_final, False
         if not self._server_vad_enabled and not self._vad_speaking and not finalized:
             return
-        transcript = fix_vocabulary(evt.get("transcript", "").strip())
+        transcript = fix_vocabulary(self._session_files(evt.get("transcript", "").strip()))
         if not transcript:
             if finalized:
                 await self.push_frame(TranscriptionFinalizedFrame())
@@ -227,7 +241,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
 STT_MODELS = {"moonshine": "Moonshine-Medium-Streaming", "whisper": "whisper-v3-turbo-FLM"}
 
 
-def create_stt(settings: VoiceSettings) -> STTService:
+def create_stt(settings: VoiceSettings, target: Target | None = None) -> STTService:
     engine = os.environ.get("PANVOICE_STT_ENGINE") or "moonshine"
     if engine not in STT_MODELS:
         logger.warning("Unknown PANVOICE_STT_ENGINE {!r}; using moonshine", engine)
@@ -246,4 +260,5 @@ def create_stt(settings: VoiceSettings) -> STTService:
         base_url=lemonade_realtime_url(settings.lemonade_url),
         model=model,
         language=Language.EN,
+        target=target,
     )

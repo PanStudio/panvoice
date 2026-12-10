@@ -1702,6 +1702,7 @@ dependencies = [
     { name = "httpx" },
     { name = "pipecat-ai", extra = ["openai", "webrtc"] },
     { name = "pocket-tts" },
+    { name = "ptts" },
     { name = "pywebpush" },
     { name = "torch", version = "2.15.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(python_full_version < '3.14' and sys_platform == 'darwin') or (platform_python_implementation != 'PyPy' and sys_platform == 'darwin')" },
     { name = "torch", version = "2.15.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "(python_full_version >= '3.14' and platform_python_implementation == 'PyPy') or sys_platform != 'darwin'" },
@@ -1720,6 +1721,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28" },
     { name = "pipecat-ai", extras = ["openai", "silero", "webrtc"], specifier = ">=1.18,<2" },
     { name = "pocket-tts", specifier = ">=4.0.1" },
+    { name = "ptts", specifier = ">=0.8.4" },
     { name = "pywebpush", specifier = ">=2" },
     { name = "torch", specifier = ">=2.5", index = "https://download.pytorch.org/whl/cpu" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.32" },
@@ -2022,6 +2024,25 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/9b/ca/25afc144934014700c52e05103c2421997482d561f3101ff352e1292fb81/protobuf-6.33.6-cp39-abi3-manylinux2014_s390x.whl", hash = "sha256:c96c37eec15086b79762ed265d59ab204dabc53056e3443e702d2681f4b39ce3", size = 339381, upload-time = "2026-03-18T19:04:54.616Z" },
     { url = "https://files.pythonhosted.org/packages/16/92/d1e32e3e0d894fe00b15ce28ad4944ab692713f2e7f0a99787405e43533a/protobuf-6.33.6-cp39-abi3-manylinux2014_x86_64.whl", hash = "sha256:e9db7e292e0ab79dd108d7f1a94fe31601ce1ee3f7b79e0692043423020b0593", size = 323436, upload-time = "2026-03-18T19:04:55.768Z" },
     { url = "https://files.pythonhosted.org/packages/c4/72/02445137af02769918a93807b2b7890047c32bfb9f90371cbc12688819eb/protobuf-6.33.6-py3-none-any.whl", hash = "sha256:77179e006c476e69bf8e8ce866640091ec42e1beb80b213c3900006ecfba6901", size = 170656, upload-time = "2026-03-18T19:04:59.826Z" },
+]
+
+[[package]]
+name = "ptts"
+version = "0.8.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2c/a0/596ddc1d4ed4e3f1706b1198d80e895c996f40a41e9086ce1a860a3b47a7/ptts-0.8.4.tar.gz", hash = "sha256:080b081a8f232bd3c63fdf777512c68f3d15e6241062b39f0885cf1a3c191c8b", size = 463344, upload-time = "2026-12-09T17:45:10.011Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/66/54/593f5b5cee42638675dcab46d31d14c71bc810077562b94971f654affad6/ptts-0.8.4-cp39-abi3-macosx_10_12_x86_64.whl", hash = "sha256:8e949a392da91c8f696a5fe18fe9635ca950e2a13d663b2051a51af593866b04", size = 8367233, upload-time = "2026-12-09T17:44:51.997Z" },
+    { url = "https://files.pythonhosted.org/packages/a4/e1/9600e57568f4f0e3fee3e473d0107ac41945fb017063765c4070d1f4012f/ptts-0.8.4-cp39-abi3-macosx_11_0_arm64.whl", hash = "sha256:08b06f839412db9fde8c72a34da1deda66a3144b52c4b7ff53a0b5b42c462bf6", size = 8122216, upload-time = "2026-12-09T17:44:54.161Z" },
+    { url = "https://files.pythonhosted.org/packages/36/42/7489b43a6385f05de83d70f21d72ec4b0d196bfcbf3055fd90a55299dc44/ptts-0.8.4-cp39-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:5ec02e69fb673579b3b8213be2b49d4e02b8364f7fb273ad2edd3318dc8d995e", size = 8143969, upload-time = "2026-12-09T17:44:56.324Z" },
+    { url = "https://files.pythonhosted.org/packages/4c/67/89b8cd1a44d62f66c1ede425d492afbb5f2a6603737b648395affa9b7a4d/ptts-0.8.4-cp39-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:1b82b5e326b809f896eb206e0fceba28371be03cffb62e80780075ae8ca9932f", size = 9052608, upload-time = "2026-12-09T17:44:58.424Z" },
+    { url = "https://files.pythonhosted.org/packages/34/37/cc30b602cca47c832521b972bc45b744e14f037f10f2e45ce6b16d47e25b/ptts-0.8.4-cp39-abi3-musllinux_1_2_aarch64.whl", hash = "sha256:6318eec0c542e9eb78547b2be4813dcd2335dc13c82ab2ef28e9c7036c28cbb1", size = 8321332, upload-time = "2026-12-09T17:45:00.941Z" },
+    { url = "https://files.pythonhosted.org/packages/dc/e1/3cb58477d780794f077bf2d996302eb3322a6818a256bfa116298925ed87/ptts-0.8.4-cp39-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:1cf5a488cff3c1954efee857afbd9f397827737dbcb1d6966c0b576fa107c255", size = 9083431, upload-time = "2026-12-09T17:45:03.476Z" },
+    { url = "https://files.pythonhosted.org/packages/06/7e/87bef86e16c5d100d3df1e7aa1c801847a6d8b6164e4c2d9aae33ce4349f/ptts-0.8.4-cp39-abi3-win_amd64.whl", hash = "sha256:d066c57c71686b4085fcc850e6cb141fe9722ad30a520db5e614b9e0d2bc4efc", size = 8418568, upload-time = "2026-12-09T17:45:05.895Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/ce/6b99ee6aa7a90974a253e9886fcf7314c4386a56c84f39183cc34481c971/ptts-0.8.4-cp39-abi3-win_arm64.whl", hash = "sha256:20520e906ffe7ac56c1ec475689980805c9c46ac6dba3fd35297e387a66b0c0f", size = 7901318, upload-time = "2026-12-09T17:45:08.452Z" },
 ]
 
 [[package]]

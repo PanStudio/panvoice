@@ -1,9 +1,9 @@
-"""Panos's voice: Pocket TTS in process by default, Kokoro over Lemonade when Pocket cannot start.
+"""Panos's voice: Pocket TTS or Phonon in process, Kokoro over Lemonade when neither can start.
 
-PANVOICE_TTS_ENGINE picks the engine (pocket or kokoro) and PANVOICE_TTS_VOICE its voice.
+PANVOICE_TTS_ENGINE picks the engine (pocket, phonon or kokoro) and PANVOICE_TTS_VOICE its voice.
 """
 
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
 from functools import cache
 import asyncio
 import os
@@ -27,10 +27,10 @@ from panvoice.voice.services import (
     sanitize_spoken_text,
 )
 
-# Measured winners (UTMOS, round-trip WER, first audio): Pocket int8 "jane", then Kokoro "af_heart".
-DEFAULT_VOICES = {"pocket": "jane", "kokoro": "af_heart"}
+# Measured winners (UTMOS, round-trip WER, first audio): Pocket int8 "jane", Phonon q8 "Hadley", Kokoro "af_heart".
+DEFAULT_VOICES = {"pocket": "jane", "phonon": "Hadley", "kokoro": "af_heart"}
 _KOKORO_MODEL = "kokoro-v1"
-_POCKET_THREADS = 4
+_THREADS = 4
 
 _SILENCE_THRESHOLD = 200
 _PRE_ROLL_BYTES = LEMONADE_TTS_SAMPLE_RATE * 2 * 40 // 1000  # 40 ms keeps soft onsets like "s" and "h"
@@ -91,29 +91,81 @@ def trim_leading_silence(data: bytes, pre_roll: bytearray) -> tuple[bytes, bool]
     return out, True
 
 
+# Synthesizes text as float chunks, stopping at the next chunk once the event is set.
+Synth = Callable[[str, threading.Event], Iterator[np.ndarray]]
+
+
 @cache
 def _pocket_model():
     import torch
     from pocket_tts import TTSModel
 
     warnings.filterwarnings("ignore", message="torch.quantize_per_tensor")
-    torch.set_num_threads(_POCKET_THREADS)
+    torch.set_num_threads(_THREADS)
     return TTSModel.load_model(quantize=True)
 
 
-# A Pocket model is not thread-safe; calls, prewarm and voice loads take turns on it.
-_POCKET_LOCK = threading.Lock()
+def _pocket_voice(voice: str) -> Synth:
+    model = _pocket_model()
+    state = model.get_state_for_audio_prompt(voice)
+    return lambda text, stop: (chunk.numpy() for chunk in model.generate_audio_stream(state, text, stop=stop))
 
 
 @cache
-def _pocket(voice: str):
-    """The shared Pocket model and the voice's state, warmed with one short phrase."""
-    model = _pocket_model()
-    with _POCKET_LOCK:
-        state = model.get_state_for_audio_prompt(voice)
-        for _ in model.generate_audio_stream(state, "Hi."):
+def _phonon_model():
+    import ptts
+
+    ptts.set_num_threads(_THREADS)
+    return ptts.TTS(ptts.DEFAULT_MODEL, lang="en", quant="q8")
+
+
+def _phonon_voice(voice: str) -> Synth:
+    model = _phonon_model()
+
+    def synth(text: str, stop: threading.Event) -> Iterator[np.ndarray]:
+        with model.stream(text, voice=voice) as audio:  # leaving the block stops Phonon's workers
+            for chunk in audio:
+                if stop.is_set():
+                    return
+                yield chunk
+
+    return synth
+
+
+_SYNTHS: dict[str, Callable[[str], Synth]] = {"pocket": _pocket_voice, "phonon": _phonon_voice}
+# An in-process model is not thread-safe; calls, warmups and voice loads take turns on it.
+_LOCK = threading.Lock()
+
+
+def _pcm(chunk: np.ndarray) -> bytes:
+    return np.clip(chunk * 32767, -32768, 32767).astype(np.int16).tobytes()
+
+
+@cache
+def _synth(engine: str, voice: str) -> Synth:
+    """An in-process engine speaking with the voice, warmed with one short phrase."""
+    with _LOCK:
+        synth = _SYNTHS[engine](voice)
+        for _ in synth("Hi.", threading.Event()):
             pass
-    return model, state
+    return synth
+
+
+def warm(engine: str, voice: str) -> bool:
+    """Load an in-process voice and cache its fixed phrases; False when it cannot start."""
+    if engine not in _SYNTHS:
+        return True
+    try:
+        synth = _synth(engine, voice)
+        for phrase in _PREWARM_PHRASES:
+            if (engine, voice, phrase) not in _PHRASE_CACHE:
+                with _LOCK:
+                    pcm = b"".join(map(_pcm, synth(phrase, threading.Event())))
+                _PHRASE_CACHE[engine, voice, phrase] = trim_leading_silence(pcm, bytearray())[0]
+    except Exception as exc:
+        logger.warning("{} TTS voice {!r} failed to start ({}); speaking with Kokoro", engine, voice, exc)
+        return False
+    return True
 
 
 class PanosTTSService(TTSService):
@@ -131,35 +183,17 @@ class PanosTTSService(TTSService):
         self._engine = engine
         self._voice = voice
         self._kokoro = AsyncOpenAI(api_key=_LEMONADE_API_KEY, base_url=lemonade_url)
-        self._prewarm_task: asyncio.Task[None] | None = None
 
     def can_generate_metrics(self) -> bool:
         return True
 
     async def start(self, frame: StartFrame) -> None:
         await super().start(frame)
-        if self._engine == "pocket":
-            try:
-                await asyncio.to_thread(_pocket, self._voice)
-            except Exception as exc:
-                logger.warning("Pocket TTS failed to start ({}); speaking with Kokoro", exc)
-                self._engine, self._voice = "kokoro", DEFAULT_VOICES["kokoro"]
-        self._prewarm_task = asyncio.create_task(self._prewarm(), name="panvoice-tts-prewarm")
+        if not await asyncio.to_thread(warm, self._engine, self._voice):
+            self._engine, self._voice = "kokoro", DEFAULT_VOICES["kokoro"]
 
-    async def cleanup(self) -> None:
-        if self._prewarm_task is not None:
-            self._prewarm_task.cancel()
-        await super().cleanup()
-
-    async def _prewarm(self) -> None:
-        # run_tts caches every short phrase it synthesizes, so draining it once fills the cache.
-        for phrase in _PREWARM_PHRASES:
-            if (self._engine, self._voice, phrase) not in _PHRASE_CACHE:
-                async for _ in self.run_tts(phrase, "prewarm"):
-                    pass
-
-    async def _pocket_pcm(self, text: str) -> AsyncIterator[bytes]:
-        model, state = _pocket(self._voice)
+    async def _local_pcm(self, text: str) -> AsyncIterator[bytes]:
+        synth = _synth(self._engine, self._voice)
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
         stop = threading.Event()
@@ -167,22 +201,21 @@ class PanosTTSService(TTSService):
         def produce() -> None:
             item: Exception | None = None
             try:
-                with _POCKET_LOCK:
-                    for chunk in model.generate_audio_stream(state, text, stop=stop):
-                        pcm = np.clip(chunk.numpy() * 32767, -32768, 32767).astype(np.int16).tobytes()
-                        loop.call_soon_threadsafe(queue.put_nowait, pcm)
+                with _LOCK:
+                    for chunk in synth(text, stop):
+                        loop.call_soon_threadsafe(queue.put_nowait, _pcm(chunk))
             except Exception as exc:
                 item = exc
             loop.call_soon_threadsafe(queue.put_nowait, item)
 
-        threading.Thread(target=produce, name="pocket-tts", daemon=True).start()
+        threading.Thread(target=produce, name=f"{self._engine}-tts", daemon=True).start()
         try:
             while (item := await queue.get()) is not None:
                 if isinstance(item, Exception):
                     raise item
                 yield item
         finally:
-            stop.set()  # an interruption closes this generator; the model stops at its next frame
+            stop.set()  # an interruption closes this generator; the model stops at its next chunk
 
     async def _kokoro_pcm(self, text: str) -> AsyncIterator[bytes]:
         async with self._kokoro.audio.speech.with_streaming_response.create(
@@ -217,7 +250,7 @@ class PanosTTSService(TTSService):
         captured = bytearray()
         pre_roll = bytearray()
         speaking = False
-        pcm = self._pocket_pcm(text) if self._engine == "pocket" else self._kokoro_pcm(text)
+        pcm = self._local_pcm(text) if self._engine in _SYNTHS else self._kokoro_pcm(text)
         try:
             async for data in pcm:
                 if not speaking:
@@ -245,13 +278,8 @@ def _choice() -> tuple[str, str]:
 
 
 def preload() -> None:
-    """Load the call voice now, so the first call after a daemon start does not wait seconds for it."""
-    engine, voice = _choice()
-    if engine == "pocket":
-        try:
-            _pocket(voice)
-        except Exception as exc:
-            logger.warning("Pocket TTS preload failed ({}); calls will fall back to Kokoro", exc)
+    """Load the call voice and its fixed phrases now, so no call waits seconds for them."""
+    warm(*_choice())
 
 
 def create_tts(settings: VoiceSettings) -> PanosTTSService:

@@ -58,7 +58,7 @@ async def run_call(
             ),
         )
 
-        stt = create_stt(settings)
+        stt = create_stt(settings, line.target)
         tts = create_tts(settings)
 
         user_aggregator = LLMUserAggregator(
