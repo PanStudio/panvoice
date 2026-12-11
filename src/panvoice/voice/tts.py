@@ -27,7 +27,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.utils.text.transforms.voice_formatter import VoiceFormatter
 
 from panvoice.push import default_state_dir, write_private_file
-from panvoice.voice.bridge import AGENT_NAMES, greeting
+from panvoice.voice.bridge import AGENT_NAMES, QUESTION_ACKS, TASK_ACKS, greeting
 from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, _LEMONADE_API_KEY, lemonade_url
 
 # The shipped Phonon voices as (gender, accent). The stack lane screened each at UTMOS 4.46 or higher and
@@ -54,8 +54,8 @@ _CACHE_MAX_CHARS = 40
 # Phonon's take of a line follows its seed. Of seeds 0 to 15 this one has the best worst-case UTMOS (3.22) among
 # those whose every fixed phrase, in all ten voices, whisper-v3-turbo heard right.
 _PHRASE_SEED = 5
-_CACHE_MAX_ENTRIES = 128
-_PREWARM_PHRASES = ("On it.", "Sent.", "Approved.", "Denied.", "Stopped.", *map(greeting, AGENT_NAMES.values()))
+_CACHE_MAX_ENTRIES = 192
+_PREWARM_PHRASES = (*QUESTION_ACKS, *TASK_ACKS, "Sent.", "Approved.", "Denied.", "Stopped.", *map(greeting, AGENT_NAMES.values()))
 _PHRASE_CACHE: dict[tuple[str, str], bytes] = {}
 _SAMPLE_LINE = "All four tests pass, and nothing is waiting on you."
 

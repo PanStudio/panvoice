@@ -182,7 +182,8 @@ async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
     tap_r1 = {"type": "tap", "id": "r1", "allow": False}
     spoken = await _call(AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE), "run tests", "card", "what does it run", "yes", tap_r1, screens=screens)
     assert spoken[1:] == [
-        "On it.", "All 8 tests passed.", "On it.",
+        # Acks rotate, so two requests in a row do not sound the same.
+        "On it.", "All 8 tests passed.", "Sure thing.",
         "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
         # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
         "Say yes or no to the open approval, or tap it on your screen.",

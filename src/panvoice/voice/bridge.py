@@ -2,7 +2,7 @@
 
 A finished user turn is a clear yes or no to an open voice-approvable approval, an option of an open
 question, or words for the agent: talk where the manifest lists it, streamed clause by clause into TTS,
-else say, an "On it." and the answer when it comes back. Line events speak cards, run outcomes and the
+else say, a short ack ("On it.", "Let me check.") and the answer when it comes back. Line events speak cards, run outcomes and the
 answers this call is owed. The phone's call screen gets the call state, the open card and what to say over
 the data channel, and its Approve, Deny and option taps come back through tap().
 """
@@ -82,7 +82,11 @@ _GUIDE = (
 # How each agent names itself on a call.
 AGENT_NAMES = {"pancode": "Panos", "claude": "Claude Code", "codex": "Codex"}
 _OPENING_WAIT = 0.05  # seconds for the cards and pages PanCode replays at attach to arrive before a greeting
-_ACK = "On it."
+# Short acks, rotated so the call never sounds canned: a question gets a look-up, an instruction a go-ahead.
+QUESTION_ACKS = ("Let me check.", "One sec.", "Let me see.")
+TASK_ACKS = ("On it.", "Sure thing.", "Got it.")
+_BARE_ACK_RE = re.compile(r"(on it|sure( thing)?|got it|ok(ay)?|one sec(ond)?|let me (check|see|look))[.!]?", re.I)
+_QUESTION_RE = re.compile(r"(what|what's|how|why|where|when|who|which|is|are|was|were|can|could|do|does|did|have|has)\b", re.I)
 _ACK_AFTER = 0.4  # seconds of silence after a talk before the ack covers the agent's first words
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
 _DEAF = "I can't hear you right now. Use the text thread, or call me again."
@@ -181,6 +185,7 @@ class LineBridge(FrameProcessor):
         self._questions: dict[str, tuple[Question, ...]] = {}
         self._phase = ""
         self._talk: Talk | None = None
+        self._acks = 0
         self._owed = False  # a say or steered talk whose answer this call speaks when it arrives
         self._answered = False  # that answer was spoken
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
@@ -345,9 +350,12 @@ class LineBridge(FrameProcessor):
                 first = asyncio.ensure_future(anext(clauses, None))
                 try:
                     # A slow model leaves the caller in silence; the cached ack plays in a few milliseconds.
-                    if not (await asyncio.wait({first}, timeout=_ACK_AFTER))[0]:
-                        await self._speak(_ACK)
+                    acked = not (await asyncio.wait({first}, timeout=_ACK_AFTER))[0]
+                    if acked:
+                        await self._speak(self._ack(text))
                     clause = await first
+                    if acked and clause is not None and _BARE_ACK_RE.fullmatch(clause.strip()):
+                        clause = await anext(clauses, None)  # the agent's own "On it." after ours would be a stutter
                 finally:
                     first.cancel()
                 while clause is not None:
@@ -357,7 +365,7 @@ class LineBridge(FrameProcessor):
                 # The ack is spoken while PanCode takes the say, which costs 100 to 500 ms on its own.
                 owed = self._owed, self._answered, self._screen
                 self._owe_answer()
-                await self._speak(_ACK)
+                await self._speak(self._ack(text))
                 try:
                     await self._line.say(text)
                 except LineError:
@@ -373,6 +381,11 @@ class LineBridge(FrameProcessor):
         finally:
             self._routing = False
             await self._publish()
+
+    def _ack(self, text: str) -> str:
+        pool = QUESTION_ACKS if text.rstrip().endswith("?") or _QUESTION_RE.match(text.strip()) else TASK_ACKS
+        self._acks += 1
+        return pool[(self._acks - 1) % len(pool)]
 
     async def _settle(self, talk: Talk) -> None:
         """Owe the answer of a steered talk, even one the user cut off."""

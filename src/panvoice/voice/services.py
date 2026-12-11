@@ -184,7 +184,7 @@ class LemonadeRealtimeSTTService(OpenAIRealtimeSTTService):
 # Words a speech model has no reason to expect; Moonshine leans toward them without retraining. Each call
 # adds its session's Python file names and PANVOICE_STT_KEYTERMS adds more, comma separated. Keep the list
 # short: a long or boosted list invents them.
-_KEYTERMS = ("pytest", "git status", "git diff", "git log", "git commit", "npm install", "PanCode", "Panos")
+_KEYTERMS = ("pytest", "git status", "git diff", "git log", "git commit", "npm install", "PanCode", "Panos", "brainstorm")
 _MAX_FILE_KEYTERMS = 12  # a session with more Python files than this biases toward none of them
 _MOONSHINE_TAIL = [0.0] * (LEMONADE_STT_SAMPLE_RATE // 10)
 

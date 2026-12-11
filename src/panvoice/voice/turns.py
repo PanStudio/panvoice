@@ -28,8 +28,13 @@ _MID_THOUGHT = frozenset(
     "and or but because if than "
     "to of in on at for with from about into onto by "
     "is are was were can could would should will "
+    "still just also "
     "um uh er erm hmm".split()
 )
+# A short reply that ends a sentence or signs off is finished, though Smart Turn, with so little audio to judge,
+# often hears it as unfinished and waits out its whole stop window ("Bye.", "I am.", "okay thank you").
+_SHORT_REPLY_WORDS = 4
+_SIGN_OFFS = frozenset("thanks bye goodbye okay ok yes yeah yep no nope sure".split())
 # "can you check", "please run": a command verb right after a lead-in still owes its object.
 _BEFORE_END = frozenset("the an to at".split())  # "the end" is a whole thought; "calc.py end" is not
 _LEAD_INS = frozenset("you please to and then just let's lets".split())
@@ -94,6 +99,13 @@ def ends_mid_thought(text: str) -> bool:
     return words[-1] in _MID_THOUGHT or (len(words) > 1 and words[-1] in _COMMAND_VERBS and words[-2] in _LEAD_INS)
 
 
+def ends_short_reply(text: str) -> bool:
+    words = re.findall(r"[a-z']+", text.lower())
+    if not words or len(words) > _SHORT_REPLY_WORDS or ends_mid_thought(text):
+        return False
+    return text.rstrip().endswith((".", "!", "?")) or words[-1] in _SIGN_OFFS or words[-2:] == ["thank", "you"]
+
+
 def fix_vocabulary(text: str) -> str:
     """Rewrite code words speech recognizers spell out ("calc pi", "get status") as written."""
     for pattern, repl in _VOCABULARY:
@@ -136,6 +148,11 @@ class MidThoughtHoldStopStrategy(TurnAnalyzerUserTurnStopStrategy):
     async def _handle_vad_user_stopped_speaking(self, frame: VADUserStoppedSpeakingFrame):
         self._quiet_since = time.monotonic() - frame.stop_secs
         await super()._handle_vad_user_stopped_speaking(frame)
+
+    async def _handle_transcription_finalized(self):
+        if not self._turn_complete and self._vad_stopped and not self._vad_user_speaking and ends_short_reply(self._text):
+            self._turn_complete = True
+        await super()._handle_transcription_finalized()
 
     async def _maybe_report_user_turn_stopped(self):
         if self._turn_complete and not self._text and (self._transcript_finalized or self._timeout_expired):

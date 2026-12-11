@@ -60,8 +60,9 @@ whose line closed stays in the inbox until you tap **Reconnect** or **Forget**.
 - Sessions on other machines: list their ssh hosts in `PANVOICE_HOSTS`.
 
 PanCode 0.9.9 streams Panos's answer into the call as he writes it (`talk`)
-and can page you. When his first words take longer than 0.4 s, the call says
-"On it." so you are never left in silence. With an older PanCode whose attach manifest lacks `talk`, a
+and can page you. When his first words take longer than 0.4 s, the call fills
+the gap with a short ack ("Let me check." for a question, "On it." or "Sure
+thing." for a request) so you are never left in silence. With an older PanCode whose attach manifest lacks `talk`, a
 call says "On it." and speaks the answer when the turn finishes.
 
 ### Claude Code and Codex
