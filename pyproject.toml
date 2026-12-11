@@ -1,6 +1,6 @@
 [project]
 name = "panvoice"
-version = "0.1.0"
+version = "0.1.1"
 description = "Call your coding agent from your phone. Panos answers."
 readme = "README.md"
 license = "Apache-2.0"

@@ -198,7 +198,7 @@ def _keyterms(files: Sequence[str] = ()) -> list[str]:
 def _moonshine():
     """The shared in-process Moonshine model: loaded once, then one stream per VAD segment."""
     # Moonshine decodes on one core; its default thread pool only fights the rest of the machine
-    # (330 ms per flush against 113 ms on a busy zbook).
+    # (330 ms per flush against 113 ms on a busy 24-core host).
     os.environ.setdefault("MOONSHINE_ORT_SINGLE_THREAD", "1")
     import moonshine_voice
     from moonshine_voice.transcriber import Transcriber

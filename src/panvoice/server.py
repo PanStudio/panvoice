@@ -355,7 +355,7 @@ class WatchHub:
             pancode = _pancode_bin()
             hosts = list(by_host)
             results = await asyncio.gather(*(list_sessions(h, pancode=pancode) for h in hosts), return_exceptions=True)
-            for host, result in zip(hosts, results):
+            for host, result in zip(hosts, results, strict=True):
                 if isinstance(result, Exception):
                     continue
                 callable_ids = {
@@ -415,6 +415,17 @@ class WatchHub:
             self._watched[key] = now
             self._save_watched()
             return self._register_entry(key, line, manifest, now)
+
+    async def unwatch(self, session: str, host: str | None = None) -> None:
+        """Forget a watched session: no more pushes, no re-attach, gone from the inbox."""
+        key = (_normalize_host(host), session)
+        async with self._watch_lock:
+            self._watched.pop(key, None)
+            self._close_reasons.pop(key, None)
+            self._save_watched()
+            entry = self._entries.pop(key, None)
+        if entry is not None:
+            await entry.close_once()
 
     async def _pump(self, entry: _WatchedEntry) -> None:
         host, session = entry.key
@@ -710,7 +721,7 @@ def create_app() -> FastAPI:
         watched_map = hub.watched_info()
         seen_keys: set[tuple[str | None, str]] = set()
         live: list[dict[str, Any]] = []
-        for ssh_host, result in zip(hosts, results):
+        for ssh_host, result in zip(hosts, results, strict=True):
             if isinstance(result, Exception):
                 logger.warning("list_sessions failed for %s: %s", ssh_host or "local", result)
                 continue
@@ -766,6 +777,11 @@ def create_app() -> FastAPI:
             "session": entry.key[1], "host": entry.key[0],
             "role": entry.line.role, "commands": sorted(entry.manifest.commands),
         }
+
+    @app.delete("/api/watch")
+    async def unwatch(session: str, host: str | None = None) -> dict[str, str]:
+        await hub.unwatch(session, host)
+        return {"detail": "forgotten"}
 
     @app.get("/api/events")
     async def events(request: Request) -> StreamingResponse:

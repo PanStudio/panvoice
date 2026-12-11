@@ -83,6 +83,7 @@ _GUIDE = (
 AGENT_NAMES = {"pancode": "Panos", "claude": "Claude Code", "codex": "Codex"}
 _OPENING_WAIT = 0.05  # seconds for the cards and pages PanCode replays at attach to arrive before a greeting
 _ACK = "On it."
+_ACK_AFTER = 0.4  # seconds of silence after a talk before the ack covers the agent's first words
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
 _DEAF = "I can't hear you right now. Use the text thread, or call me again."
 _DONE = ("idle", "ended")
@@ -340,8 +341,18 @@ class LineBridge(FrameProcessor):
             if "talk" in cmds:
                 self._talk = talk = await self._line.talk(text, "voice")
                 self._spawn(self._settle(talk))
-                async for clause in talk:
+                clauses = aiter(talk)
+                first = asyncio.ensure_future(anext(clauses, None))
+                try:
+                    # A slow model leaves the caller in silence; the cached ack plays in a few milliseconds.
+                    if not (await asyncio.wait({first}, timeout=_ACK_AFTER))[0]:
+                        await self._speak(_ACK)
+                    clause = await first
+                finally:
+                    first.cancel()
+                while clause is not None:
                     await self._speak(clause)
+                    clause = await anext(clauses, None)
             elif "say" in cmds:
                 # The ack is spoken while PanCode takes the say, which costs 100 to 500 ms on its own.
                 owed = self._owed, self._answered, self._screen

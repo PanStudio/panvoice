@@ -2,6 +2,7 @@ import {
   connectEvents,
   decideApproval,
   endSession,
+  forgetSession,
   listSessions,
   replyQuestion,
   sayToSession,
@@ -499,6 +500,7 @@ function renderInbox() {
                 ${m?.watchError ? `<div class="inline-error">${escapeHtml(m.watchError)}</div>` : ""}
                 <div class="session-actions">
                   ${acpAgent(s.id) ? `<button type="button" class="action-btn action-btn-end" data-end-session="${escapeHtml(s.id)}">End</button>` : ""}
+                  ${closedWatched ? `<button type="button" class="action-btn action-btn-end" data-forget-session="${escapeHtml(s.id)}"${hostAttr}>Forget</button>` : ""}
                   <button type="button" class="action-btn ${callable ? "action-btn-watching" : ""}" data-watch-session="${escapeHtml(s.id)}"${hostAttr} ${m?.watchBusy ? "disabled" : ""}>${m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch"}</button>
                   <button type="button" class="action-btn" data-reply-session="${escapeHtml(s.id)}"${hostAttr}>Reply</button>
                   <button type="button" class="action-btn action-btn-call" data-call-session="${escapeHtml(s.id)}"${hostAttr} ${closedWatched ? "disabled" : ""}>Call</button>
@@ -828,6 +830,11 @@ document.addEventListener("click", (event) => {
     endSession(d.endSession)
       .then(() => showToast("Session ended.", "ok"))
       .catch((err) => showToast(err?.message || "Could not end the session.", "error"))
+      .finally(refreshSessions);
+  } else if (d.forgetSession) {
+    forgetSession(d.forgetSession, d.host || null)
+      .then(() => showToast("Session forgotten.", "ok"))
+      .catch((err) => showToast(err?.message || "Could not forget the session.", "error"))
       .finally(refreshSessions);
   } else if (d.feedSession) {
     navigate("thread", d.feedSession, sessionHost(findSession(d.feedSession)));

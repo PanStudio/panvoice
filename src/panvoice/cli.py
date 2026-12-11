@@ -165,7 +165,7 @@ def _install(args: argparse.Namespace) -> int:
 
 async def _sessions(hosts: list[str | None]) -> int:
     results = await asyncio.gather(*(list_sessions(h) for h in hosts), return_exceptions=True)
-    for host, result in zip(hosts, results):
+    for host, result in zip(hosts, results, strict=True):
         if isinstance(result, Exception):
             print(f"{host or 'local'}: {result}", file=sys.stderr)
             continue

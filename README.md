@@ -47,6 +47,8 @@ in the app; iOS delivers Web Push only to an installed app.
 
 In the PanCode session, run `/attach pair`. The session then shows up in the
 app; **Watch** it to get its pushes. `/attach off` hangs up every line.
+PanVoice joins PanCode sessions you started; it does not start one. A session
+whose line closed stays in the inbox until you tap **Reconnect** or **Forget**.
 
 - Push for every approval and question, a quiet push when a run finishes or
   fails, and a page when Panos judges something worth your attention.
@@ -58,7 +60,8 @@ app; **Watch** it to get its pushes. `/attach off` hangs up every line.
 - Sessions on other machines: list their ssh hosts in `PANVOICE_HOSTS`.
 
 PanCode 0.9.9 streams Panos's answer into the call as he writes it (`talk`)
-and can page you. With an older PanCode whose attach manifest lacks `talk`, a
+and can page you. When his first words take longer than 0.4 s, the call says
+"On it." so you are never left in silence. With an older PanCode whose attach manifest lacks `talk`, a
 call says "On it." and speaks the answer when the turn finishes.
 
 ### Claude Code and Codex

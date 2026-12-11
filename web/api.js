@@ -50,6 +50,8 @@ export function sessionHost(session) {
 export const listSessions = () => requestJson("/api/sessions").then((d) => (Array.isArray(d?.sessions) ? d.sessions : []));
 export const watchSession = (session, host = null) =>
   requestJson("/api/watch", { method: "POST", body: host ? { session, host } : { session } });
+export const forgetSession = (session, host = null) =>
+  requestJson(`/api/watch?session=${encodeURIComponent(session)}${host ? `&host=${encodeURIComponent(host)}` : ""}`, { method: "DELETE" });
 export const sayToSession = (session, text, host = null) =>
   requestJson(`/api/sessions/${encodeURIComponent(session)}/say${host ? `?host=${encodeURIComponent(host)}` : ""}`, {
     method: "POST",
