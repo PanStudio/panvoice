@@ -13,13 +13,19 @@ you hear comes from the agent itself.
 PanVoice is a companion to [PanCode](https://github.com/PanStudio/pancode) and
 also drives Claude Code and Codex sessions.
 
+- **Check in** on a long run without opening a laptop.
+- **Give direction** hands-free: "run the tests", "stop", "yes".
+- **Think it through** out loud with the agent.
+- **Handle an escalation** when the agent pages you or asks for a decision.
+
 ## Install
 
 You need Linux with systemd user services, [uv](https://docs.astral.sh/uv/),
-and Tailscale on both the machine and the phone.
+and Tailscale on both the machine and the phone. Speech runs on the CPU and the
+daemon holds about 1.3 GB of memory with its voices loaded.
 
 ```bash
-uv tool install git+https://github.com/PanStudio/panvoice
+uv tool install --python 3.12 git+https://github.com/PanStudio/panvoice
 panvoice install
 # open the printed https://<machine>.<tailnet>.ts.net on your phone
 ```
@@ -51,9 +57,9 @@ app; **Watch** it to get its pushes. `/attach off` hangs up every line.
   `panvoice text <session-id>`.
 - Sessions on other machines: list their ssh hosts in `PANVOICE_HOSTS`.
 
-Streamed answers (`talk`) and pages need a PanCode release whose attach
-manifest lists them. With PanCode 0.9.9-rc.1 a call says "On it." and speaks
-the answer when the turn finishes.
+PanCode 0.9.9 streams Panos's answer into the call as he writes it (`talk`)
+and can page you. With an older PanCode whose attach manifest lacks `talk`, a
+call says "On it." and speaks the answer when the turn finishes.
 
 ### Claude Code and Codex
 

@@ -7,6 +7,16 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.12"
 authors = [{ name = "Anthony Kougkas" }]
+keywords = ["voice", "coding-agent", "pancode", "claude-code", "codex", "webrtc", "pwa", "tailscale", "speech"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Web Environment",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Sound/Audio :: Speech",
+    "Topic :: Software Development",
+]
 dependencies = [
     "fastapi>=0.115",
     "moonshine-voice==0.1.6",
@@ -20,7 +30,10 @@ dependencies = [
 panvoice = "panvoice.cli:main"
 
 [project.urls]
+Homepage = "https://github.com/PanStudio/panvoice"
 Repository = "https://github.com/PanStudio/panvoice.git"
+Issues = "https://github.com/PanStudio/panvoice/issues"
+Releases = "https://github.com/PanStudio/panvoice/releases"
 
 [build-system]
 requires = ["hatchling"]
