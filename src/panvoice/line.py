@@ -209,6 +209,11 @@ class Talk:
             self._clauses.put_nowait(clause)
 
     def finish(self, outcome: TalkDone | LineError) -> None:
+        # A hung-up call cancels the task awaiting done, and with it the future; the line closing later
+        # must not fail its reader on it.
+        if self.done.done():
+            self._clauses.put_nowait(None)
+            return
         if isinstance(outcome, LineError):
             self.done.set_exception(outcome)
         else:
@@ -235,7 +240,7 @@ class Talk:
         if (clause := await self._clauses.get()) is not None and not self._cancelled:
             return clause
         self._clauses.put_nowait(None)
-        if not self._cancelled and self.done.done() and (exc := self.done.exception()) is not None:
+        if not self._cancelled and self.done.done() and not self.done.cancelled() and (exc := self.done.exception()) is not None:
             raise exc
         raise StopAsyncIteration
 
