@@ -19,6 +19,39 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "panvoice"
 DEFAULT_SUBJECT = "mailto:panvoice@localhost"
+PUSH_KINDS = frozenset({"approval", "question", "page", "run.completed", "run.failed"})
+
+
+def _normalize_prefs(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("panvoice preferences must be an object")
+    unknown = set(raw) - {"silent", "disabled"}
+    if unknown:
+        raise ValueError(f"unknown panvoice preference field(s): {', '.join(sorted(unknown))}")
+    silent = raw.get("silent", False)
+    if not isinstance(silent, bool):
+        raise ValueError("panvoice.silent must be a boolean")
+    disabled_raw = raw.get("disabled", [])
+    if not isinstance(disabled_raw, list):
+        raise ValueError("panvoice.disabled must be a list of notification kinds")
+    disabled: list[str] = []
+    for kind in disabled_raw:
+        if not isinstance(kind, str) or kind not in PUSH_KINDS:
+            raise ValueError(f"unsupported push notification kind: {kind!r}")
+        if kind not in disabled:
+            disabled.append(kind)
+    return {"silent": silent, "disabled": disabled}
+
+
+def _prefs_for(sub: dict[str, Any]) -> tuple[bool, frozenset[str]]:
+    raw = sub.get("panvoice")
+    if raw is None:
+        return False, frozenset()
+    try:
+        prefs = _normalize_prefs(raw)
+    except ValueError:
+        return False, frozenset()
+    return prefs["silent"], frozenset(prefs["disabled"])
 
 
 def default_state_dir() -> Path:
@@ -94,7 +127,10 @@ class PushService:
         endpoint = subscription.get("endpoint")
         if not isinstance(endpoint, str) or not endpoint.startswith(("http://", "https://")):
             raise ValueError("subscription must include an http(s) endpoint")
-        self._subscriptions[endpoint] = dict(subscription)
+        stored = dict(subscription)
+        if "panvoice" in subscription:
+            stored["panvoice"] = _normalize_prefs(subscription["panvoice"])
+        self._subscriptions[endpoint] = stored
         self._save_subscriptions()
 
     def send_background(self, payload: dict[str, Any]) -> None:
@@ -105,11 +141,22 @@ class PushService:
         task.add_done_callback(self._tasks.discard)
 
     async def notify(self, payload: dict[str, Any]) -> bool:
-        """Push to every subscription; False only when there are subscriptions and none accepted it."""
+        """Push to every eligible subscription; False only when eligible subscriptions exist and none accepted it."""
         subs = list(self._subscriptions.items())
         if not subs:
             return True
-        body = json.dumps(payload)
+        kind = payload.get("kind")
+        eligible: list[tuple[str, dict[str, Any], bool]] = []
+        for ep, sub in subs:
+            silent, disabled = _prefs_for(sub)
+            if isinstance(kind, str) and kind in disabled:
+                continue
+            eligible.append((ep, sub, silent))
+        if not eligible:
+            return True
+
+        base_body = json.dumps(payload)
+        silent_body = json.dumps({**payload, "quiet": True}) if any(s for _, _, s in eligible) else base_body
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         session = self._session
@@ -117,11 +164,12 @@ class PushService:
         expired: list[str] = []
         accepted: list[str] = []
 
-        async def _deliver(endpoint: str, sub: dict[str, Any]) -> None:
+        async def _deliver(endpoint: str, sub: dict[str, Any], silent: bool) -> None:
+            sub_info = {k: v for k, v in sub.items() if k != "panvoice"}
             try:
                 await webpush_async(
-                    subscription_info=sub,
-                    data=body,
+                    subscription_info=sub_info,
+                    data=silent_body if silent else base_body,
                     vapid_private_key=self._vapid,
                     vapid_claims={"sub": self.subject},
                     ttl=300,
@@ -138,7 +186,7 @@ class PushService:
             except Exception as exc:
                 logger.warning("Web Push error for %s: %s", endpoint, exc)
 
-        await asyncio.gather(*(_deliver(ep, sub) for ep, sub in subs))
+        await asyncio.gather(*(_deliver(ep, sub, silent) for ep, sub, silent in eligible))
 
         if [ep for ep in expired if self._subscriptions.pop(ep, None) is not None]:
             self._save_subscriptions()
