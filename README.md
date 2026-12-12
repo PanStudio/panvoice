@@ -41,8 +41,11 @@ Tailscale login as the only allowed user, writes `panvoice.service` under
 `enable panvoice.service`, and `restart panvoice.service`, publishes the port
 with `tailscale serve --bg`, and prints preflight findings.
 
-- `--dry-run` previews every file write, command, and preflight check without
-  writing files or running service/Tailscale commands.
+- `--dry-run` previews planned file writes and service/Serve changes without
+  modifying the unit, env file, or Tailscale Serve; it may still run read-only
+  queries (`tailscale status --json` when Tailscale is present, and in human
+  mode preflight probes for `loginctl` and Lemonade `/models`; `--dry-run --json`
+  skips preflight).
 - `--force` replaces an existing unit file and restarts the running service so
   upgrades or port changes take effect immediately (without `--force`, an
   existing unit is left untouched).
@@ -64,21 +67,24 @@ running) plus any installed ACP adapters.
 
 PanVoice joins PanCode sessions you started; it never starts or stops them over
 ACP. Selecting **PanCode** in the Agent picker shows `/attach pair` guidance
-and jumps to **Live sessions** without loading ACP projects or history.
+and a **Go to live sessions** button without loading ACP projects or history.
 
 - In a PanCode terminal, run `/attach pair` to make the session **callable**.
   `/attach off` hangs up every line.
 - **Callable vs watched**: a callable PanCode session can take a direct
   **Call**, but it is not **watched** (no inbox stream or Web Push) until you
-  tap **Watch** or send a **Reply**. Opening **Reply** watches once
-  automatically before sending, and keeps your draft with the refusal reason if
-  watching fails.
+  tap **Watch** or open **Reply**. Opening **Reply** starts the watch
+  automatically (and sending awaits or retries it once without double-sending),
+  keeping your draft with the refusal reason if watching fails.
 - Watch-based pushes cover approvals, questions, pages, and run
   completed/failed updates subject to each device's Settings preferences.
-- **Call**: PanCode 0.9.9+ streams Panos's reply (`talk`) and supports `page`
-  / `page.ack`, `ask`, `brief`, `interrupt`, `decide`, and `reply`. When first
-  words take longer than 0.4 s, the call plays a short ack ("Let me check.",
-  "On it.", etc.). Older attach v1/no-`talk` sessions fall back to `say`.
+- **Call**: capabilities follow the session's granted attach role and
+  advertised `Manifest`. Where PanCode's manifest includes them (for example
+  PanCode 0.9.9+ under `/attach pair`), a call can stream Panos's reply
+  (`talk`) and use `page` / `page.ack`, `ask`, `brief`, `interrupt`, `decide`,
+  and `reply`. When first words take longer than 0.4 s, the call plays a short
+  ack ("Let me check.", "On it.", etc.). Sessions whose manifest lacks `talk`
+  (including attach v1) fall back to `say` when granted.
 - **Reply**: the same line as text in the phone app or from a terminal with
   `panvoice text <session-id>`.
 - Remote PanCode sessions: list their SSH hosts in `PANVOICE_HOSTS`.
@@ -144,11 +150,12 @@ daemon state:
     `page`, `run.completed`, and `run.failed`. Disabled kinds are skipped on
     the daemon per subscription before Web Push delivery so opted-out devices
     are not woken.
-  - **Alerts & sync**: preferences save locally without requesting browser
-    notification permission until you explicitly tap **Alerts**. If syncing
-    enrollment or preference changes to the daemon fails (or the browser
-    subscription lookup rejects), Settings keeps the pending state across
-    reloads and shows **Retry** rather than claiming synced.
+  - **Alerts & sync**: preferences save locally (when browser storage is
+    available) without requesting notification permission until you explicitly
+    tap **Alerts**. If syncing enrollment or preference changes to the daemon
+    fails (or the browser subscription lookup rejects), Settings shows **Retry**
+    rather than claiming synced and preserves the pending state across reloads
+    when browser storage is working.
 - **Shared on daemon**
   - **Watched sessions**: **Watch** or **Stop watching** any listed session
     (preserving SSH host). Stopping a watch clears pending cards for that
@@ -164,21 +171,24 @@ daemon state:
 
 ### Checking on a real phone
 
-Automated tests here stub browser push, audio, and visibility events; they do
-not measure real-phone radio, OS notification sound, or battery drain. On your
-phone, verify four things:
+The repository's `pytest` suite covers fake agents (`fake_pancode.py`,
+`fake_acp.py`) and server-side behavior; browser checks are not part of
+`pytest`, and nothing here measures real-phone radio, OS notification sound,
+or battery drain. On your phone, verify four things:
 
-1. **Silent mode**: trigger a normally audible push (for example an approval or
+1. **Silent mode**: if OS/browser notifications are allowed to make sound or
+   vibrate, trigger a normally audible push (for example an approval or normal
    page) with Silent off (expect sound/vibration) and again with Silent on
    (expect a visible notification with no sound or vibration, while a voice
    call still plays audio normally).
 2. **Disabled kind**: turn off one kind (such as Pages), trigger it, and confirm
    no notification arrives on that phone while an enabled kind (such as
    Approvals) still does.
-3. **Reload & unsynced retry**: toggle a switch and reload the PWA (expect the
-   switch state to persist); if you toggle while the daemon is unreachable,
-   confirm the unsynced **Retry** banner survives reload and clears once the
-   daemon is back and you tap **Retry**.
+3. **Reload & unsynced retry**: with normal browser storage enabled, toggle a
+   switch and reload the PWA (expect the switch state to persist); if you
+   toggle while the daemon is unreachable, confirm the unsynced **Retry**
+   banner survives reload and clears once the daemon is back and you tap
+   **Retry**.
 4. **Lock screen & idle battery**: start a call and lock the phone (expect the
    call to end and the OS microphone indicator to clear immediately). Leave the
    app backgrounded overnight with no call and compare Chrome/PWA battery usage
@@ -191,28 +201,31 @@ machine-readable `v: 1` JSON envelope with `--json` (for tooling such as
 PanCode's future `/voice` integration, which is not implemented in this
 repository):
 
-- `panvoice status [--json]` — read-only health check. Always exits `0` with
-  `ok: true` even when unconfigured or missing tools; `ready` is `true` only
-  when `daemon == "active"`, `configured == true`, loopback TCP `reachable`
-  succeeds on the unit's configured port, and `url` is a verified Tailscale
-  Serve root proxy for that port (`url` is `null` if no matching rule exists,
-  never guessed). `daemon` is one of `active`, `inactive`, `failed`,
-  `activating`, `deactivating`, `unknown`, or `not-installed`; `actions` lists
-  the available subset of `install`, `restart`, and `logs`; `watched` reads
-  persisted PanCode watches from `watched.json` (not a live daemon query).
+- `panvoice status [--json]` — read-only health check. For valid invocations,
+  exits `0` with `ok: true` even when unconfigured or missing tools; `ready`
+  is `true` only when `daemon == "active"`, `configured == true`, loopback TCP
+  `reachable` succeeds on the unit's configured port, and `url` is a verified
+  Tailscale Serve root proxy for that port (`url` is `null` if no matching
+  rule exists, never guessed). `daemon` is one of `active`, `inactive`,
+  `failed`, `activating`, `deactivating`, `unknown`, or `not-installed`;
+  `actions` lists the available subset of `install`, `restart`, and `logs`;
+  `watched` reads persisted PanCode watches from `watched.json` (not a live
+  daemon query).
 - `panvoice install [flags] [--json]` — writes env/unit and configures systemd
   + Tailscale Serve; returns `dry_run` and verified `url` (`null` on dry-run or
   `--no-serve`). Fails before writing config if required `systemctl` or
   `tailscale` binaries are missing.
 - `panvoice restart [--json]` — runs `systemctl --user restart panvoice.service`.
 - `panvoice logs [--json]` — reads up to the last 50 user journal entries via
-  `journalctl --user -u panvoice.service --no-pager -n 50 -o json` and redacts
-  them at source to fixed service/server lifecycle summaries or `[redacted]`
-  with UTC timestamp and priority (never raw prompts, transcripts, or secrets).
+  `journalctl --user -u panvoice.service --no-pager -n 50 -o json`; PanVoice
+  filters and redacts each entry before output into fixed service/server
+  lifecycle summaries or `[redacted]` with UTC timestamp and priority (never
+  raw prompts, transcripts, or secrets).
 
-Every `--json` command prints one JSON object on stdout containing
-`{v: 1, ok, version, error}` and exits `0` when `ok` is `true` or `1` when
-`ok` is `false` (operational failures omit raw subprocess stderr).
+For valid command arguments (excluding `argparse` usage errors), every `--json`
+command prints one JSON object on stdout containing `{v: 1, ok, version, error}`
+and exits `0` when `ok` is `true` or `1` when `ok` is `false` (operational
+failures omit raw subprocess stderr).
 
 ```json
 {
