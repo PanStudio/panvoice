@@ -10,7 +10,8 @@ import {
   watchSession,
 } from "./api.js";
 import { CallController } from "./call.js";
-import { enablePush, getPushStatus, registerServiceWorker } from "./push.js";
+import { enablePush, getPushStatus, registerServiceWorker, syncPushPrefs } from "./push.js";
+import { loadDevicePrefs, renderSettings, saveDevicePrefs, toServerPushPrefs } from "./settings.js";
 import { renderStartSession } from "./start.js";
 import { renderVoices } from "./voices.js";
 
@@ -26,8 +27,10 @@ const PUSH_LABELS = { enabled: "Alerts on", denied: "Blocked", "ios-install": "A
 const SSE_LABELS = { open: "Live", connecting: "Connecting…" };
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
+const loadedPrefs = loadDevicePrefs();
+
 const state = {
-  route: { view: "call", session: null, host: null },
+  route: { view: "call", section: null, session: null, host: null },
   sessions: [],
   sessionsError: "",
   acpAgents: new Map(),
@@ -42,6 +45,9 @@ const state = {
   threads: new Map(),
   sseStatus: "connecting",
   pushStatus: { state: "off", subscribed: false },
+  prefs: loadedPrefs.prefs,
+  storageOk: loadedPrefs.storageOk,
+  pushSync: { status: "idle", error: "" },
   call: null,
 };
 
@@ -55,11 +61,14 @@ const dom = {
   viewCall: $("view-call"),
   viewInbox: $("view-inbox"),
   viewThread: $("view-thread"),
-  viewVoices: $("view-voices"),
+  viewSettings: $("view-settings"),
+  settingsBody: $("settings-body"),
+  settingsVoicesSection: $("settings-voices-section"),
+  settingsVoices: $("settings-voices"),
   tabbar: $("tabbar"),
   tabCall: $("tab-call"),
   tabInbox: $("tab-inbox"),
-  tabVoices: $("tab-voices"),
+  tabSettings: $("tab-settings"),
   tabCallLive: $("tab-call-live"),
   tabInboxBadge: $("tab-inbox-badge"),
   callApprovalBanner: $("call-approval-banner"),
@@ -114,6 +123,8 @@ let closeEvents = null;
 let sessionPollTimer = null;
 let sessionsInFlight = null;
 let startSessionMounted = false;
+let pushSyncInFlight = false;
+let pushSyncDirty = false;
 
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
@@ -172,8 +183,9 @@ function sessionLabel(sessionId) {
 function parseRoute() {
   const [pathPart, queryPart = ""] = (window.location.hash || "#call").replace(/^#/, "").split("?");
   const params = new URLSearchParams(queryPart);
-  const view = ["inbox", "thread", "voices"].includes(pathPart) ? pathPart : "call";
-  return { view, session: params.get("session") || null, host: params.get("host") || null };
+  const rawView = pathPart === "voices" ? "settings" : pathPart;
+  const view = ["inbox", "thread", "settings"].includes(rawView) ? rawView : "call";
+  return { view, section: pathPart === "voices" ? "voices" : null, session: params.get("session") || null, host: params.get("host") || null };
 }
 
 function navigate(view, session = null, host = null) {
@@ -194,9 +206,100 @@ function renderActiveView({ session = null, includeCall = false } = {}) {
   if (includeCall && state.route.view === "call") renderCall();
   if (state.route.view === "inbox") renderInbox();
   if (state.route.view === "thread" && (!session || session === state.route.session)) renderThread();
+  if (state.route.view === "settings") settingsView.render();
 }
 
-const loadVoices = renderVoices(dom.viewVoices, showToast);
+function persistPrefs() {
+  state.storageOk = saveDevicePrefs(state.prefs);
+}
+
+async function queuePushPrefSync() {
+  pushSyncDirty = true;
+  if (pushSyncInFlight) return;
+  pushSyncInFlight = true;
+  try {
+    while (pushSyncDirty) {
+      pushSyncDirty = false;
+      const shouldIndicate = state.pushStatus?.state === "enabled" && state.pushStatus?.subscribed;
+      if (shouldIndicate) {
+        state.pushSync = { status: "syncing", error: "" };
+        renderActiveView();
+      }
+      try {
+        const res = await syncPushPrefs(toServerPushPrefs(state.prefs));
+        if (!pushSyncDirty) {
+          state.pushSync = res.synced ? { status: "synced", error: "" } : { status: "idle", error: "" };
+        }
+      } catch (err) {
+        if (!pushSyncDirty) {
+          const msg = err?.message || "Could not sync push preferences.";
+          state.pushSync = { status: "error", error: msg };
+          showToast(`Saved locally, not synced: ${msg}`, "error");
+        }
+      }
+      renderActiveView();
+    }
+  } finally {
+    pushSyncInFlight = false;
+  }
+}
+
+const loadVoices = renderVoices(dom.settingsVoices, showToast);
+const settingsView = renderSettings(dom.settingsBody, {
+  getPrefs: () => state.prefs,
+  getStorageOk: () => state.storageOk,
+  getPushStatus: () => state.pushStatus,
+  getSyncState: () => state.pushSync,
+  getSessions: () => ({ sessions: state.sessions, error: state.sessionsError }),
+  getSessionInfo(s) {
+    const m = state.meta.get(s.id);
+    const watched = Boolean(m ? m.watched : s.watched);
+    const callable = Boolean(m ? m.callable : s.callable);
+    return {
+      label: sessionLabel(s.id),
+      host: sessionHost(s),
+      displayHost: s.host || "",
+      watched,
+      callable,
+      busy: Boolean(m?.watchBusy),
+      error: m?.watchError || "",
+    };
+  },
+  onToggleSilent() {
+    state.prefs = { ...state.prefs, silent: !state.prefs.silent };
+    persistPrefs();
+    renderActiveView();
+    queuePushPrefSync();
+  },
+  onToggleBattery() {
+    state.prefs = { ...state.prefs, batteryFriendly: !state.prefs.batteryFriendly };
+    persistPrefs();
+    if (state.prefs.batteryFriendly) stopSessionPoll();
+    else startSessionPoll();
+    renderActiveView();
+  },
+  onToggleKind(kind) {
+    const disabled = new Set(state.prefs.disabled);
+    if (disabled.has(kind)) disabled.delete(kind);
+    else disabled.add(kind);
+    state.prefs = { ...state.prefs, disabled: [...disabled] };
+    persistPrefs();
+    renderActiveView();
+    queuePushPrefSync();
+  },
+  onRetrySync() {
+    queuePushPrefSync();
+  },
+  onRefreshSessions() {
+    refreshSessions();
+  },
+  onWatch(sessionId, host) {
+    handleWatch(sessionId, host);
+  },
+  onUnwatch(sessionId, host) {
+    handleForget(sessionId, host);
+  },
+});
 
 const callController = new CallController({
   audioEl: dom.remoteAudio,
@@ -606,9 +709,9 @@ function applyRoute({ refresh = true } = {}) {
   dom.viewCall.hidden = route.view !== "call";
   dom.viewInbox.hidden = route.view !== "inbox";
   dom.viewThread.hidden = route.view !== "thread";
-  dom.viewVoices.hidden = route.view !== "voices";
+  dom.viewSettings.hidden = route.view !== "settings";
   dom.tabbar.hidden = route.view === "thread";
-  for (const tab of [dom.tabCall, dom.tabInbox, dom.tabVoices]) {
+  for (const tab of [dom.tabCall, dom.tabInbox, dom.tabSettings]) {
     tab.setAttribute("aria-current", tab.dataset.tab === route.view ? "page" : "false");
   }
 
@@ -628,8 +731,11 @@ function applyRoute({ refresh = true } = {}) {
     getMeta(route.session).sendError = "";
     renderThread();
     if (visible && !isWatching(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
-  } else if (route.view === "voices") {
+  } else if (route.view === "settings") {
+    settingsView.render();
+    if (refresh && visible) refreshSessions();
     if (visible) loadVoices();
+    if (route.section === "voices") dom.settingsVoicesSection.scrollIntoView?.({ behavior: "auto", block: "start" });
   } else {
     renderCall();
   }
@@ -754,6 +860,43 @@ async function handleWatch(sessionId, host = null, { silent = false } = {}) {
   return m.watchPromise;
 }
 
+async function handleForget(sessionId, host = null) {
+  const m = sessionId ? getMeta(sessionId) : null;
+  if (!m || m.watchBusy) return false;
+  m.watchBusy = true;
+  m.watchError = "";
+  renderActiveView();
+
+  let ok = false;
+  try {
+    await forgetSession(sessionId, host);
+    m.watched = false;
+    const normHost = host || null;
+    for (const [rid, item] of [...state.approvals.entries()]) {
+      if (item.session === sessionId && (item.host || null) === normHost) {
+        state.approvals.delete(rid);
+        state.deciding.delete(rid);
+      }
+    }
+    for (const [qid, item] of [...state.questions.entries()]) {
+      if (item.session === sessionId && (item.host || null) === normHost) {
+        state.questions.delete(qid);
+        state.replying.delete(qid);
+      }
+    }
+    ok = true;
+    renderApprovalBadges();
+    showToast("Stopped watching session.", "ok");
+  } catch (err) {
+    m.watchError = err?.message || "Could not stop watching session.";
+    showToast(m.watchError, "error");
+  } finally {
+    m.watchBusy = false;
+    await refreshSessions();
+  }
+  return ok;
+}
+
 async function runCardAction(map, busySet, requestId, action, okMsg, failMsg) {
   if (!requestId || busySet.has(requestId)) return;
   busySet.add(requestId);
@@ -860,12 +1003,15 @@ dom.refreshSessionsBtn.addEventListener("click", refreshSessions);
 
 dom.pushBtn.addEventListener("click", async () => {
   try {
-    state.pushStatus = await enablePush();
+    state.pushStatus = await enablePush(toServerPushPrefs(state.prefs));
+    state.pushSync = { status: "synced", error: "" };
     renderPushButton();
+    renderActiveView();
     showToast("Push alerts enabled.", "ok");
   } catch (err) {
     state.pushStatus = await getPushStatus();
     renderPushButton();
+    renderActiveView();
     showToast(err?.message || "Could not enable push alerts.", "error");
   }
 });
@@ -898,10 +1044,7 @@ document.addEventListener("click", (event) => {
       .catch((err) => showToast(err?.message || "Could not end the session.", "error"))
       .finally(refreshSessions);
   } else if (d.forgetSession) {
-    forgetSession(d.forgetSession, d.host || null)
-      .then(() => showToast("Session forgotten.", "ok"))
-      .catch((err) => showToast(err?.message || "Could not forget the session.", "error"))
-      .finally(refreshSessions);
+    handleForget(d.forgetSession, d.host || null);
   } else if (d.feedSession) {
     navigate("thread", d.feedSession, sessionHost(findSession(d.feedSession)));
   }
@@ -982,9 +1125,9 @@ function stopSessionPoll() {
 }
 
 function startSessionPoll() {
-  if (sessionPollTimer !== null || document.visibilityState !== "visible") return;
+  if (sessionPollTimer !== null || document.visibilityState !== "visible" || state.prefs.batteryFriendly) return;
   sessionPollTimer = setInterval(() => {
-    if (document.visibilityState === "visible") refreshSessions();
+    if (document.visibilityState === "visible" && !state.prefs.batteryFriendly) refreshSessions();
   }, SESSION_POLL_MS);
 }
 
@@ -1023,7 +1166,7 @@ function startLive({ refresh = true } = {}) {
   startSessionPoll();
   if (refresh && !wasLive) {
     refreshSessions();
-    if (state.route.view === "voices") loadVoices();
+    if (state.route.view === "settings") loadVoices();
     else if (state.route.view === "thread" && !isWatching(state.route.session)) {
       handleWatch(state.route.session, resolveHost(state.route.session), { silent: true });
     }

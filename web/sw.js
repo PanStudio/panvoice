@@ -1,4 +1,4 @@
-const CACHE_NAME = "panvoice-shell-v5";
+const CACHE_NAME = "panvoice-shell-v6";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -6,6 +6,7 @@ const SHELL_ASSETS = [
   "/app.js",
   "/start.js",
   "/voices.js",
+  "/settings.js",
   "/api.js",
   "/call.js",
   "/push.js",

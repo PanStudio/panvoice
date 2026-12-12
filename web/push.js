@@ -48,7 +48,7 @@ export async function getPushStatus() {
   return { state: "off", subscribed: false };
 }
 
-export async function enablePush() {
+export async function enablePush(panvoicePrefs = null) {
   if (!isPushSupported()) {
     throw new Error(
       iosNeedsInstall()
@@ -79,6 +79,20 @@ export async function enablePush() {
       applicationServerKey: urlBase64ToUint8Array(vapidKey),
     }));
 
-  await subscribePushOnServer(sub.toJSON());
+  const payload = panvoicePrefs ? { ...sub.toJSON(), panvoice: panvoicePrefs } : sub.toJSON();
+  await subscribePushOnServer(payload);
   return { state: "enabled", subscribed: true };
+}
+
+export async function syncPushPrefs(panvoicePrefs) {
+  if (!isPushSupported() || Notification.permission !== "granted") {
+    return { synced: false, subscribed: false };
+  }
+  const reg = await registerServiceWorker();
+  const sub = await reg?.pushManager.getSubscription();
+  if (!sub) {
+    return { synced: false, subscribed: false };
+  }
+  await subscribePushOnServer({ ...sub.toJSON(), panvoice: panvoicePrefs });
+  return { synced: true, subscribed: true };
 }

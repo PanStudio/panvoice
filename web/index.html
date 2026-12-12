@@ -149,8 +149,17 @@
           </div>
         </section>
 
-        <!-- VOICES VIEW -->
-        <section id="view-voices" class="view view-inbox" aria-label="Voices" hidden></section>
+        <!-- SETTINGS VIEW -->
+        <section id="view-settings" class="view view-inbox" aria-label="Settings" hidden>
+          <div id="settings-body" class="stack"></div>
+          <div id="settings-voices-section" class="section" data-settings-group="daemon-voices">
+            <div class="section-head">
+              <h2 class="section-title">Voices</h2>
+              <span class="scope-pill">Shared on daemon</span>
+            </div>
+            <div id="settings-voices"></div>
+          </div>
+        </section>
 
         <!-- THREAD VIEW -->
         <section id="view-thread" class="view view-thread" aria-label="Text thread" hidden>
@@ -211,13 +220,16 @@
           <span class="tab-label">Inbox</span>
         </a>
 
-        <a href="#voices" id="tab-voices" class="tab-item" data-tab="voices">
+        <a href="#settings" id="tab-settings" class="tab-item" data-tab="settings">
           <span class="tab-icon-wrap">
             <svg viewBox="0 0 24 24" width="21" height="21" fill="none" aria-hidden="true">
-              <path d="M4 12v0m4-4v8m4-11v14m4-10v6m4-3v0" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+              <path d="M4 7h10m4 0h2M4 12h4m4 0h8M4 17h12m4 0h0" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+              <circle cx="16" cy="7" r="2" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="10" cy="12" r="2" stroke="currentColor" stroke-width="1.8" />
+              <circle cx="18" cy="17" r="2" stroke="currentColor" stroke-width="1.8" />
             </svg>
           </span>
-          <span class="tab-label">Voices</span>
+          <span class="tab-label">Settings</span>
         </a>
       </nav>
 
