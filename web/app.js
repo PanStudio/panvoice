@@ -37,6 +37,7 @@ const state = {
   deciding: new Set(),
   questions: new Map(),
   replying: new Set(),
+  sending: new Set(),
   feed: [],
   threads: new Map(),
   sseStatus: "connecting",
@@ -117,7 +118,7 @@ let startSessionMounted = false;
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
   if (!m) {
-    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "", watchPromise: null };
+    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "", sendError: "", watchPromise: null };
     state.meta.set(sessionId, m);
   }
   return m;
@@ -125,6 +126,7 @@ function getMeta(sessionId) {
 
 const isCallable = (id) => Boolean(id && state.meta.get(id)?.callable);
 const isWatching = (id) => Boolean(id && state.meta.get(id)?.watched && state.meta.get(id)?.callable);
+const isCurrentThread = (id) => state.route.view === "thread" && state.route.session === id;
 const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (ch) => HTML_ESC[ch]);
 const formatClock = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const basename = (path) => (path ? String(path).replace(/\/+$/, "").split("/").pop() || path : "");
@@ -567,10 +569,10 @@ function renderThread() {
   dom.threadWatchBtn.dataset.active = String(watching);
   dom.threadWatchBtn.disabled = Boolean(m?.watchBusy);
   dom.threadCallBtn.disabled = closedWatched;
-  if (m?.watchError) {
-    dom.threadError.textContent = m.watchError;
-    dom.threadError.hidden = false;
-  }
+  dom.threadSendBtn.disabled = state.sending.has(sid);
+  const threadError = m?.sendError || m?.watchError || "";
+  dom.threadError.textContent = threadError;
+  dom.threadError.hidden = !threadError;
 
   const sessionApprovals = [...state.approvals.values()].filter((a) => a.session === sid);
   const sessionQuestions = [...state.questions.values()].filter((q) => q.session === sid);
@@ -623,7 +625,7 @@ function applyRoute({ refresh = true } = {}) {
     renderInbox();
     if (refresh && visible) refreshSessions();
   } else if (route.view === "thread") {
-    dom.threadError.hidden = true;
+    getMeta(route.session).sendError = "";
     renderThread();
     if (visible && !isWatching(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
   } else if (route.view === "voices") {
@@ -772,42 +774,56 @@ async function runCardAction(map, busySet, requestId, action, okMsg, failMsg) {
 async function handleSendThread(event) {
   event.preventDefault();
   const sid = state.route.session;
-  const text = dom.threadInput.value.trim();
-  if (!sid || !text) return;
+  const raw = dom.threadInput.value;
+  const text = raw.trim();
+  if (!sid || !text || state.sending.has(sid)) return;
 
+  const m = getMeta(sid);
+  state.sending.add(sid);
+  m.sendError = "";
   dom.threadSendBtn.disabled = true;
+  dom.threadError.textContent = "";
   dom.threadError.hidden = true;
+  dom.threadInput.value = "";
+  dom.threadInput.style.height = "auto";
   const host = resolveHost(sid);
+  let entry = null;
 
   try {
     if (!isWatching(sid)) {
       const ok = await handleWatch(sid, host, { silent: true });
       if (!ok || !isWatching(sid)) {
-        dom.threadError.textContent = state.meta.get(sid)?.watchError || "Could not watch session.";
-        dom.threadError.hidden = false;
+        if (!m.watchError) m.sendError = "Could not watch session.";
+        if (isCurrentThread(sid)) {
+          if (!dom.threadInput.value) dom.threadInput.value = raw;
+          renderThread();
+        }
         return;
       }
     }
 
     const thread = getThread(sid);
-    const entry = { role: "user", text, ts: Date.now() };
+    entry = { role: "user", text, ts: Date.now() };
     thread.push(entry);
-    dom.threadInput.value = "";
-    dom.threadInput.style.height = "auto";
-    renderThread();
+    if (isCurrentThread(sid)) renderThread();
 
-    try {
-      await sayToSession(sid, text, host);
-    } catch (err) {
+    await sayToSession(sid, text, host);
+    m.sendError = "";
+    if (isCurrentThread(sid)) renderThread();
+  } catch (err) {
+    if (entry) {
+      const thread = getThread(sid);
       const idx = thread.indexOf(entry);
       if (idx !== -1) thread.splice(idx, 1);
-      dom.threadInput.value = text;
-      dom.threadError.textContent = err?.message || "Message refused.";
-      dom.threadError.hidden = false;
+    }
+    m.sendError = err?.message || "Message refused.";
+    if (isCurrentThread(sid)) {
+      if (!dom.threadInput.value) dom.threadInput.value = raw;
       renderThread();
     }
   } finally {
-    dom.threadSendBtn.disabled = false;
+    state.sending.delete(sid);
+    dom.threadSendBtn.disabled = state.route.view === "thread" ? state.sending.has(state.route.session) : false;
   }
 }
 
@@ -923,7 +939,7 @@ dom.threadInput.addEventListener("input", () => {
 dom.threadInput.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
-    dom.threadForm.requestSubmit();
+    if (!dom.threadSendBtn.disabled) dom.threadForm.requestSubmit();
   }
 });
 
