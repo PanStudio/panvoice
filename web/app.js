@@ -22,8 +22,6 @@ const ICON_WAVE = `<svg viewBox="0 0 24 24" width="34" height="34" fill="none"><
 const ICON_MIC = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><rect x="9" y="3" width="6" height="11" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3m-3 0h6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const ICON_MIC_OFF = `<svg viewBox="0 0 24 24" width="20" height="20" fill="none"><path d="M9 9v2a3 3 0 0 0 5.1 2.1M15 9.3V6a3 3 0 0 0-5.4-1.8M5 11a7 7 0 0 0 11.5 5.4M19 11a7 7 0 0 1-.5 2.6M12 18v3m-3 0h6M3 3l18 18" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-// A session PanVoice started reports its agent as its surface; every other session is PanCode's, and Panos speaks for it.
-const AGENT_NAMES = { claude: "Claude Code", codex: "Codex", opencode: "OpenCode" };
 const PUSH_LABELS = { enabled: "Alerts on", denied: "Blocked", "ios-install": "Add to Home" };
 const SSE_LABELS = { open: "Live", connecting: "Connecting…" };
 const HTML_ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
@@ -32,6 +30,8 @@ const state = {
   route: { view: "call", session: null, host: null },
   sessions: [],
   sessionsError: "",
+  acpAgents: new Map(),
+  attachCallName: "Panos",
   meta: new Map(),
   approvals: new Map(),
   deciding: new Set(),
@@ -117,20 +117,33 @@ let startSessionMounted = false;
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
   if (!m) {
-    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "" };
+    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "", watchPromise: null };
     state.meta.set(sessionId, m);
   }
   return m;
 }
 
 const isCallable = (id) => Boolean(id && state.meta.get(id)?.callable);
+const isWatching = (id) => Boolean(id && state.meta.get(id)?.watched && state.meta.get(id)?.callable);
 const escapeHtml = (text) => String(text ?? "").replace(/[&<>"']/g, (ch) => HTML_ESC[ch]);
 const formatClock = (ts) => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const basename = (path) => (path ? String(path).replace(/\/+$/, "").split("/").pop() || path : "");
 const findSession = (id) => state.sessions.find((s) => s.id === id) || null;
-const acpAgent = (id) => AGENT_NAMES[findSession(id)?.surface] || "";
-const agentName = (id) => acpAgent(id) || "Panos";
+const acpAgent = (id) => state.acpAgents.get(findSession(id)?.surface) || "";
+const agentName = (id) => acpAgent(id) || state.attachCallName;
 const resolveHost = (id) => state.route.host || sessionHost(findSession(id));
+
+function applyAgentCatalog(data) {
+  const entries = Array.isArray(data?.catalog) ? data.catalog : Array.isArray(data?.adapters) ? data.adapters : [];
+  state.acpAgents.clear();
+  for (const item of entries) {
+    if (!item?.id) continue;
+    if (item.mode === "start") state.acpAgents.set(item.id, item.name || item.id);
+    else if (item.mode === "join" && item.call_name) state.attachCallName = item.call_name;
+  }
+  renderCall();
+  renderActiveView();
+}
 
 function showToast(message, kind = "info") {
   if (!message) return;
@@ -476,8 +489,9 @@ function renderInbox() {
             const m = state.meta.get(s.id);
             const title = sessionLabel(s.id);
             const phase = m?.phase || s.activity?.state || "";
-            const isWatched = Boolean(m?.watched || s.watched);
-            const callable = Boolean(m?.callable || s.callable);
+            const isWatched = Boolean(m ? m.watched : s.watched);
+            const callable = Boolean(m ? m.callable : s.callable);
+            const watching = isWatched && callable;
             const closedWatched = isWatched && !callable;
             const host = sessionHost(s);
             const hostAttr = host ? ` data-host="${escapeHtml(host)}"` : "";
@@ -505,7 +519,7 @@ function renderInbox() {
                 <div class="session-actions">
                   ${acpAgent(s.id) ? `<button type="button" class="action-btn action-btn-end" data-end-session="${escapeHtml(s.id)}">End</button>` : ""}
                   ${closedWatched ? `<button type="button" class="action-btn action-btn-end" data-forget-session="${escapeHtml(s.id)}"${hostAttr}>Forget</button>` : ""}
-                  <button type="button" class="action-btn ${callable ? "action-btn-watching" : ""}" data-watch-session="${escapeHtml(s.id)}"${hostAttr} ${m?.watchBusy ? "disabled" : ""}>${m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch"}</button>
+                  <button type="button" class="action-btn ${watching ? "action-btn-watching" : ""}" data-watch-session="${escapeHtml(s.id)}"${hostAttr} ${m?.watchBusy ? "disabled" : ""}>${m?.watchBusy ? "…" : watching ? "Watching" : closedWatched ? "Reconnect" : "Watch"}</button>
                   <button type="button" class="action-btn" data-reply-session="${escapeHtml(s.id)}"${hostAttr}>Reply</button>
                   <button type="button" class="action-btn action-btn-call" data-call-session="${escapeHtml(s.id)}"${hostAttr} ${closedWatched ? "disabled" : ""}>Call</button>
                 </div>
@@ -547,12 +561,16 @@ function renderThread() {
   dom.threadPhase.dataset.phase = phase;
   dom.threadPhase.hidden = !phase;
 
-  const callable = Boolean(m?.callable);
-  const closedWatched = Boolean(m?.watched) && !callable;
-  dom.threadWatchBtn.textContent = m?.watchBusy ? "…" : callable ? "Watching" : closedWatched ? "Reconnect" : "Watch";
-  dom.threadWatchBtn.dataset.active = String(callable);
+  const watching = Boolean(m?.watched && m?.callable);
+  const closedWatched = Boolean(m?.watched) && !m?.callable;
+  dom.threadWatchBtn.textContent = m?.watchBusy ? "…" : watching ? "Watching" : closedWatched ? "Reconnect" : "Watch";
+  dom.threadWatchBtn.dataset.active = String(watching);
   dom.threadWatchBtn.disabled = Boolean(m?.watchBusy);
   dom.threadCallBtn.disabled = closedWatched;
+  if (m?.watchError) {
+    dom.threadError.textContent = m.watchError;
+    dom.threadError.hidden = false;
+  }
 
   const sessionApprovals = [...state.approvals.values()].filter((a) => a.session === sid);
   const sessionQuestions = [...state.questions.values()].filter((q) => q.session === sid);
@@ -607,7 +625,7 @@ function applyRoute({ refresh = true } = {}) {
   } else if (route.view === "thread") {
     dom.threadError.hidden = true;
     renderThread();
-    if (visible && !isCallable(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
+    if (visible && !isWatching(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
   } else if (route.view === "voices") {
     if (visible) loadVoices();
   } else {
@@ -705,28 +723,33 @@ async function refreshSessions() {
 
 async function handleWatch(sessionId, host = null, { silent = false } = {}) {
   const m = sessionId ? getMeta(sessionId) : null;
-  if (!m || m.watchBusy) return false;
+  if (!m) return false;
+  if (m.watchPromise) return m.watchPromise;
   m.watchBusy = true;
   m.watchError = "";
   renderActiveView();
 
-  let ok = false;
-  try {
-    await watchSession(sessionId, host);
-    m.watched = m.callable = true;
-    m.watchedAt = Date.now() / 1000;
-    ok = true;
-    if (!silent) showToast(`Watching ${sessionLabel(sessionId)}`, "ok");
-  } catch (err) {
-    m.watchError = err?.message || "Watch failed.";
-    if (!silent) showToast(m.watchError, "error");
-  } finally {
-    m.watchBusy = false;
-    syncIdleCallTarget();
-    renderCall();
-    renderActiveView();
-  }
-  return ok;
+  m.watchPromise = (async () => {
+    let ok = false;
+    try {
+      await watchSession(sessionId, host);
+      m.watched = m.callable = true;
+      m.watchedAt = Date.now() / 1000;
+      ok = true;
+      if (!silent) showToast(`Watching ${sessionLabel(sessionId)}`, "ok");
+    } catch (err) {
+      m.watchError = err?.message || "Watch failed.";
+      if (!silent) showToast(m.watchError, "error");
+    } finally {
+      m.watchBusy = false;
+      m.watchPromise = null;
+      syncIdleCallTarget();
+      renderCall();
+      renderActiveView();
+    }
+    return ok;
+  })();
+  return m.watchPromise;
 }
 
 async function runCardAction(map, busySet, requestId, action, okMsg, failMsg) {
@@ -754,22 +777,35 @@ async function handleSendThread(event) {
 
   dom.threadSendBtn.disabled = true;
   dom.threadError.hidden = true;
-  const thread = getThread(sid);
-  const entry = { role: "user", text, ts: Date.now() };
-  thread.push(entry);
-  dom.threadInput.value = "";
-  dom.threadInput.style.height = "auto";
-  renderThread();
+  const host = resolveHost(sid);
 
   try {
-    await sayToSession(sid, text, resolveHost(sid));
-  } catch (err) {
-    const idx = thread.indexOf(entry);
-    if (idx !== -1) thread.splice(idx, 1);
-    dom.threadInput.value = text;
-    dom.threadError.textContent = err?.message || "Message refused.";
-    dom.threadError.hidden = false;
+    if (!isWatching(sid)) {
+      const ok = await handleWatch(sid, host, { silent: true });
+      if (!ok || !isWatching(sid)) {
+        dom.threadError.textContent = state.meta.get(sid)?.watchError || "Could not watch session.";
+        dom.threadError.hidden = false;
+        return;
+      }
+    }
+
+    const thread = getThread(sid);
+    const entry = { role: "user", text, ts: Date.now() };
+    thread.push(entry);
+    dom.threadInput.value = "";
+    dom.threadInput.style.height = "auto";
     renderThread();
+
+    try {
+      await sayToSession(sid, text, host);
+    } catch (err) {
+      const idx = thread.indexOf(entry);
+      if (idx !== -1) thread.splice(idx, 1);
+      dom.threadInput.value = text;
+      dom.threadError.textContent = err?.message || "Message refused.";
+      dom.threadError.hidden = false;
+      renderThread();
+    }
   } finally {
     dom.threadSendBtn.disabled = false;
   }
@@ -909,9 +945,17 @@ if ("serviceWorker" in navigator) {
 function ensureStartSession() {
   if (startSessionMounted) return;
   startSessionMounted = true;
-  renderStartSession($("start-session"), async (target) => {
-    await refreshSessions();
-    if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
+  renderStartSession($("start-session"), {
+    onCatalog: applyAgentCatalog,
+    onShowLive() {
+      refreshSessions();
+      dom.sessionsList.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+      (dom.sessionsList.querySelector("button") || dom.refreshSessionsBtn)?.focus?.();
+    },
+    async onStart(target) {
+      await refreshSessions();
+      if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
+    },
   });
 }
 
@@ -964,7 +1008,7 @@ function startLive({ refresh = true } = {}) {
   if (refresh && !wasLive) {
     refreshSessions();
     if (state.route.view === "voices") loadVoices();
-    else if (state.route.view === "thread" && !isCallable(state.route.session)) {
+    else if (state.route.view === "thread" && !isWatching(state.route.session)) {
       handleWatch(state.route.session, resolveHost(state.route.session), { silent: true });
     }
   }

@@ -19,6 +19,7 @@ from typing import Any
 import urllib.request
 
 from panvoice import __version__
+from panvoice.agents import AGENTS, AGENTS_BY_ID
 from panvoice.push import default_state_dir, write_private_file
 
 _SCHEMA_VERSION = 1
@@ -170,7 +171,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     unit_present, unit_exists, env_present = _check_path(unit_path), _check_path(unit_path, False), _check_path(env_path)
     configured, port = unit_present and env_present, _unit_port(unit_path)
     systemctl_bin, journalctl_bin, ts_bin = shutil.which("systemctl"), shutil.which("journalctl"), _find_tailscale()
-    pancode_bin = shutil.which(os.environ.get("PANVOICE_PANCODE") or "pancode")
+    pancode_spec = AGENTS_BY_ID["pancode"]
+    pancode_bin = shutil.which(os.environ.get(pancode_spec.env_override) or pancode_spec.command[0])
     missing = [n for n, b in (("systemctl", systemctl_bin), ("journalctl", journalctl_bin), ("tailscale", ts_bin), ("pancode", pancode_bin)) if not b]
 
     daemon = _daemon_state(systemctl_bin, unit_present)
@@ -243,8 +245,9 @@ def _render_env(existing: str, updates: dict[str, str]) -> str:
 
 def _preflight() -> None:
     print("Preflight:")
-    for name, fix in (("pancode", "install PanCode and add it to PATH"), ("claude-agent-acp", "npm install -g @agentclientprotocol/claude-agent-acp"), ("codex-acp", "npm install -g @agentclientprotocol/codex-acp")):
-        print(f"  {name}: ok ({found})" if (found := shutil.which(name)) else f"  {name}: missing ({fix})")
+    for spec in AGENTS:
+        exe = spec.command[0]
+        print(f"  {exe}: ok ({found})" if (found := shutil.which(exe)) else f"  {exe}: missing ({spec.install_hint})")
     lemonade = (os.environ.get("PANVOICE_LEMONADE_URL") or _DEFAULT_LEMONADE_URL).rstrip("/")
     try:
         urllib.request.urlopen(f"{lemonade}/models", timeout=2).close()

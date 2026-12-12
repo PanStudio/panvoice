@@ -1,10 +1,5 @@
 import { requestJson } from "./api.js";
 
-const AGENTS = [
-  ["pancode", "PanCode"],
-  ["claude", "Claude Code"],
-  ["codex", "Codex"],
-];
 const ICON_PLAY = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5L8 5.5Z" fill="currentColor"/></svg>`;
 const ICON_STOP = `<svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="currentColor"/></svg>`;
 const ICON_CHECK = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
@@ -13,14 +8,19 @@ const ICON_CHECK = `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" 
 // Returns a function that reloads the picks from the daemon.
 export function renderVoices(container, showToast) {
   const audio = new Audio();
-  let data = null; // { voices: [{ id, label, gender, accent }], agents: { agent: voice } }
-  let agent = AGENTS[0][0];
+  let data = null; // { voices: [{ id, label, gender, accent }], agents: { agent: voice }, catalog?: [{ id, name }] }
+  let agent = "";
   let playing = "";
   let error = "";
 
+  const catalog = () =>
+    Array.isArray(data?.catalog) && data.catalog.length > 0
+      ? data.catalog
+      : Object.keys(data?.agents || {}).map((id) => ({ id, name: id }));
+
   const row = (v) => {
     const mine = data.agents[agent] === v.id;
-    const others = AGENTS.filter(([id]) => id !== agent && data.agents[id] === v.id).map(([, label]) => `<span class="voice-tag">${label}</span>`).join("");
+    const others = catalog().filter((a) => a.id !== agent && data.agents[a.id] === v.id).map((a) => `<span class="voice-tag">${a.name}</span>`).join("");
     return `
       <div class="voice-row" ${mine ? "data-selected" : ""}>
         <button type="button" class="icon-btn voice-play" data-play="${v.id}" aria-label="${playing === v.id ? "Stop" : "Play"} ${v.label}">${playing === v.id ? ICON_STOP : ICON_PLAY}</button>
@@ -38,6 +38,8 @@ export function renderVoices(container, showToast) {
       container.innerHTML = error ? `<div class="inline-error">${error}</div>` : `<div class="empty-card">Loading voices…</div>`;
       return;
     }
+    const agents = catalog();
+    if (!agents.some((a) => a.id === agent)) agent = agents[0]?.id || "";
     const group = (gender, title) => `
       <div class="section">
         <div class="section-head"><h2 class="section-title">${title}</h2></div>
@@ -47,7 +49,7 @@ export function renderVoices(container, showToast) {
       <div class="section">
         <div class="section-head"><h2 class="section-title">Voice for</h2></div>
         <div class="segmented" role="tablist">
-          ${AGENTS.map(([id, label]) => `<button type="button" role="tab" data-agent="${id}" aria-selected="${id === agent}"><span>${label}</span><span class="segmented-sub">${data.agents[id]}</span></button>`).join("")}
+          ${agents.map((a) => `<button type="button" role="tab" data-agent="${a.id}" aria-selected="${a.id === agent}"><span>${a.name}</span><span class="segmented-sub">${data.agents[a.id]}</span></button>`).join("")}
         </div>
         <p class="voice-note">Each agent answers its calls in its own voice. A new pick speaks from the next call.</p>
       </div>

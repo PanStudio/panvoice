@@ -30,6 +30,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 
+from panvoice.agents import AGENTS
 from panvoice.line import (
     Answer,
     Approval,
@@ -80,7 +81,7 @@ _GUIDE = (
     ({"interrupt"}, "Say stop to stop a run.", "Stop"),
 )
 # How each agent names itself on a call.
-AGENT_NAMES = {"pancode": "Panos", "claude": "Claude Code", "codex": "Codex"}
+AGENT_NAMES = {spec.id: spec.call_name for spec in AGENTS}
 _OPENING_WAIT = 0.05  # seconds for the cards and pages PanCode replays at attach to arrive before a greeting
 # Short acks, rotated so the call never sounds canned: a question gets a look-up, an instruction a go-ahead.
 QUESTION_ACKS = ("Let me check.", "One sec.", "Let me see.")

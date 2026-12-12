@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 
 from panvoice import __version__
+from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec
 from panvoice.push import default_state_dir
 from panvoice.line import (
     SPEAK_INSTRUCTION,
@@ -43,6 +44,7 @@ from panvoice.line import (
     Phase,
     RunEvent,
     Said,
+    Talk,
     Target,
 )
 
@@ -86,24 +88,11 @@ _PROJECT_DEPTH = 2
 _RPC_TIMEOUT_SECS = 30.0
 
 
-@dataclass(frozen=True)
-class AdapterSpec:
-    id: str
-    name: str
-    command: tuple[str, ...]
-    env_override: str
-
-
-ADAPTERS: dict[str, AdapterSpec] = {
-    "claude": AdapterSpec("claude", "Claude Code", ("claude-agent-acp",), "PANVOICE_ACP_CLAUDE"),
-    "codex": AdapterSpec("codex", "Codex", ("codex-acp",), "PANVOICE_ACP_CODEX"),
-}
+AdapterSpec = AgentSpec
+ADAPTERS: dict[str, AgentSpec] = ACP_AGENTS
 
 # Modes that require user approval rather than auto-approving tool calls.
-REQUIRED_MODES: dict[str, str] = {
-    "claude": "default",
-    "codex": "read-only",
-}
+REQUIRED_MODES: dict[str, str] = {spec.id: spec.required_mode for spec in ACP_AGENTS.values() if spec.required_mode}
 
 
 def map_action_class(kind: str | None, command: str = "", paths: Sequence[str] = (), cwd: str = "") -> str:
@@ -126,6 +115,8 @@ def _search_path() -> str:
 def resolve_adapter_command(agent: str) -> list[str]:
     spec = ADAPTERS.get(agent)
     if spec is None:
+        if (known := AGENTS_BY_ID.get(agent)) is not None:
+            raise LineError(f"{known.name} sessions are joined via attach, not started over ACP")
         raise LineError(f"unknown ACP adapter {agent!r}")
     if override := os.environ.get(spec.env_override, "").strip():
         return [override, *spec.command[1:]]
@@ -135,13 +126,44 @@ def resolve_adapter_command(agent: str) -> list[str]:
     return [binary, *spec.command[1:]]
 
 
-def list_installed_adapters() -> list[dict[str, str]]:
-    installed: list[dict[str, str]] = []
+def list_installed_adapters() -> list[dict[str, Any]]:
+    installed: list[dict[str, Any]] = []
     for spec in ADAPTERS.values():
         with suppress(LineError):
             cmd = resolve_adapter_command(spec.id)
-            installed.append({"id": spec.id, "name": spec.name, "command": cmd[0]})
+            installed.append(
+                {
+                    "id": spec.id,
+                    "name": spec.name,
+                    "call_name": spec.call_name,
+                    "mode": "start",
+                    "installed": True,
+                    "command": cmd[0],
+                }
+            )
     return installed
+
+
+def list_agents() -> list[dict[str, Any]]:
+    """Advertise attach-only agents first (even without live sessions), followed by installed ACP adapters."""
+    items: list[dict[str, Any]] = []
+    for spec in AGENTS:
+        if spec.mode != "attach":
+            continue
+        exe = os.environ.get(spec.env_override, "").strip() or shutil.which(spec.command[0], path=_search_path())
+        items.append(
+            {
+                "id": spec.id,
+                "name": spec.name,
+                "call_name": spec.call_name,
+                "mode": "join",
+                "installed": bool(exe),
+                "command": exe or spec.command[0],
+                "guidance": spec.guidance,
+            }
+        )
+    items.extend(list_installed_adapters())
+    return items
 
 
 def configured_project_roots() -> list[Path]:
@@ -741,6 +763,9 @@ class AcpLine:
     async def say(self, text: str) -> str:
         return await self._live().say(text)
 
+    async def talk(self, text: str, channel: str) -> Talk:
+        raise LineError("ACP agents do not support streaming talk")
+
     async def ask(self, question: str) -> str:
         raise LineError("ACP agents do not support side questions")
 
@@ -755,6 +780,9 @@ class AcpLine:
 
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
         raise LineError("ACP agents do not support structured question replies")
+
+    async def ack_page(self, page_id: str) -> None:
+        raise LineError("ACP agents do not support page acknowledgements")
 
     async def events(self) -> AsyncIterator[LineEvent]:
         if self._queue is None:
@@ -895,8 +923,12 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 
 
 @router.get("")
-async def get_adapters() -> dict[str, list[dict[str, str]]]:
-    return {"adapters": list_installed_adapters()}
+async def get_adapters() -> dict[str, Any]:
+    catalog = [
+        {"id": spec.id, "name": spec.name, "call_name": spec.call_name, "mode": "join" if spec.mode == "attach" else "start"}
+        for spec in AGENTS
+    ]
+    return {"adapters": list_agents(), "catalog": catalog}
 
 
 @router.get("/projects")

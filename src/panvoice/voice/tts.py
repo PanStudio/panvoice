@@ -26,6 +26,7 @@ from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.utils.text.transforms.voice_formatter import VoiceFormatter
 
+from panvoice.agents import AGENTS
 from panvoice.push import default_state_dir, write_private_file
 from panvoice.voice.bridge import AGENT_NAMES, QUESTION_ACKS, TASK_ACKS, greeting
 from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, _LEMONADE_API_KEY, lemonade_url
@@ -44,7 +45,7 @@ VOICES = {
     "Juniper": ("female", "American"),
     "Maeve": ("female", "British"),
 }
-AGENT_VOICES = {"pancode": "Russell", "claude": "Hadley", "codex": "Miles"}
+AGENT_VOICES = {spec.id: spec.default_voice for spec in AGENTS}
 _KOKORO_MODEL, _KOKORO_VOICE = "kokoro-v1", "af_heart"
 _PHONON_THREADS = 2  # first audio 39 to 42 ms median against 33 to 37 ms on 4, for half the cores
 
@@ -140,7 +141,8 @@ def set_agent_voice(agent: str, voice: str) -> None:
 def voice_choices() -> dict[str, Any]:
     """What the PWA's voice selector shows: the shipped voices and each agent's current one."""
     voices = [{"id": name, "label": name, "gender": gender, "accent": accent} for name, (gender, accent) in VOICES.items()]
-    return {"voices": voices, "agents": agent_voices()}
+    catalog = [{"id": spec.id, "name": spec.name} for spec in AGENTS]
+    return {"voices": voices, "agents": agent_voices(), "catalog": catalog}
 
 
 @cache

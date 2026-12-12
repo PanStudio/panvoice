@@ -2,9 +2,9 @@ import { requestJson } from "./api.js";
 
 const CHEVRON_SVG = `<svg class="select-chevron" viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true"><path d="M5 7.5 10 12.5 15 7.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" /></svg>`;
 
-function selectBar(id, label, attr, placeholder) {
+function selectBar(id, label, attr, placeholder, wrapAttr = "") {
   return `
-    <div class="call-target-bar">
+    <div class="call-target-bar"${wrapAttr ? ` ${wrapAttr}` : ""}>
       <label class="micro-label" for="${id}">${label}</label>
       <div class="select-wrap">
         <select id="${id}" class="target-select" ${attr} disabled>
@@ -48,10 +48,14 @@ function setBanner(el, message) {
   el.hidden = !message;
 }
 
-export function renderStartSession(container, onStart) {
-  const notifyStart = typeof onStart === "function" ? onStart : onStart?.onStart;
+export function renderStartSession(container, options) {
+  const notifyStart = typeof options === "function" ? options : options?.onStart;
+  const onCatalog = typeof options === "object" ? options?.onCatalog : null;
+  const onShowLive = typeof options === "object" ? options?.onShowLive : null;
   let destroyed = false;
-  let historySeq = 0;
+  let choiceSeq = 0;
+  let adapters = [];
+  let projectsLoaded = false;
 
   container.innerHTML = `
     <form class="card" data-acp-start-form>
@@ -59,12 +63,16 @@ export function renderStartSession(container, onStart) {
         <h2 class="section-title">Start agent session</h2>
         <button type="button" class="ghost-btn" data-acp-refresh>Refresh</button>
       </div>
-      ${selectBar("acp-agent-select", "Agent", "data-acp-agent", "Loading adapters…")}
-      ${selectBar("acp-project-select", "Project", "data-acp-project", "Loading projects…")}
-      ${selectBar("acp-resume-select", "Resume", "data-acp-resume", "New session")}
+      ${selectBar("acp-agent-select", "Agent", "data-acp-agent", "Loading agents…")}
+      <div class="stack" data-join-panel hidden>
+        <p class="voice-note" data-join-guidance></p>
+        <button type="button" class="action-btn" data-show-live>Go to live sessions</button>
+      </div>
+      ${selectBar("acp-project-select", "Project", "data-acp-project", "Loading projects…", "data-acp-project-bar hidden")}
+      ${selectBar("acp-resume-select", "Resume", "data-acp-resume", "New session", "data-acp-resume-bar hidden")}
       <div class="micro-status" data-acp-status hidden></div>
       <div class="inline-error" data-acp-error hidden></div>
-      <button type="submit" class="action-btn action-btn-call" data-acp-submit disabled>Start session</button>
+      <button type="submit" class="action-btn action-btn-call" data-acp-submit disabled hidden>Start session</button>
     </form>
   `;
 
@@ -72,27 +80,34 @@ export function renderStartSession(container, onStart) {
   const form = q("[data-acp-start-form]");
   const refreshBtn = q("[data-acp-refresh]");
   const agentSelect = q("[data-acp-agent]");
+  const joinPanel = q("[data-join-panel]");
+  const joinGuidance = q("[data-join-guidance]");
+  const showLiveBtn = q("[data-show-live]");
+  const projectBar = q("[data-acp-project-bar]");
+  const resumeBar = q("[data-acp-resume-bar]");
   const projectSelect = q("[data-acp-project]");
   const resumeSelect = q("[data-acp-resume]");
   const statusEl = q("[data-acp-status]");
   const errorEl = q("[data-acp-error]");
   const submitBtn = q("[data-acp-submit]");
+
+  const selectedAdapter = () => adapters.find((a) => a.id === agentSelect.value) || null;
   const syncSubmit = () => {
-    submitBtn.disabled = !agentSelect.value || !projectSelect.value;
+    const adapter = selectedAdapter();
+    submitBtn.disabled = !adapter || adapter.mode !== "start" || !projectSelect.value;
   };
 
-  async function loadHistory() {
-    const seq = ++historySeq;
-    const agent = agentSelect.value;
+  async function loadHistory(seq) {
+    const adapter = selectedAdapter();
     const cwd = projectSelect.value;
     resumeSelect.innerHTML = `<option value="">New session</option>`;
     resumeSelect.disabled = true;
-    if (!agent || !cwd) return setBanner(statusEl, "");
+    if (!adapter || adapter.mode !== "start" || !cwd) return setBanner(statusEl, "");
 
     setBanner(statusEl, "Checking resumable history…");
     try {
-      const data = await requestJson(`/api/agents/history?${new URLSearchParams({ agent, cwd })}`);
-      if (destroyed || seq !== historySeq) return;
+      const data = await requestJson(`/api/agents/history?${new URLSearchParams({ agent: adapter.id, cwd })}`);
+      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
       const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
       resumeSelect.innerHTML = `<option value="">New session</option>`;
       for (const item of sessions) {
@@ -112,57 +127,106 @@ export function renderStartSession(container, onStart) {
             : "This adapter starts fresh sessions only."
       );
     } catch (err) {
-      if (destroyed || seq !== historySeq) return;
+      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
       setBanner(statusEl, "");
       setBanner(errorEl, `Could not load session history: ${err.message}`);
     }
   }
 
-  async function loadChoices() {
-    setBanner(errorEl, "");
-    setBanner(statusEl, "Loading adapters and projects…");
-    agentSelect.disabled = projectSelect.disabled = resumeSelect.disabled = submitBtn.disabled = true;
+  async function ensureProjects(seq) {
+    if (projectsLoaded) return true;
+    projectSelect.disabled = resumeSelect.disabled = submitBtn.disabled = true;
+    setBanner(statusEl, "Loading projects…");
     try {
-      const [adaptersData, projectsData] = await Promise.all([
-        requestJson("/api/agents"),
-        requestJson("/api/agents/projects"),
-      ]);
-      if (destroyed) return;
-      fillSelect(agentSelect, adaptersData?.adapters || [], "No adapters installed", (a) => ({
-        value: a.id,
-        text: a.name || a.id,
-      }));
+      const projectsData = await requestJson("/api/agents/projects");
+      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return false;
       fillSelect(projectSelect, projectsData?.projects || [], "No git repositories found", (p) => ({
         value: p.path,
         text: `${p.name} (${p.path})`,
       }));
+      projectsLoaded = true;
       setBanner(statusEl, "");
-      syncSubmit();
-      if (agentSelect.value && projectSelect.value) await loadHistory();
+      return true;
     } catch (err) {
-      if (destroyed) return;
+      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return false;
       setBanner(statusEl, "");
-      setBanner(errorEl, err.message || "Failed to load agents or projects.");
+      setBanner(errorEl, err.message || "Failed to load projects.");
+      return false;
     }
   }
 
-  const onChoiceChange = () => {
+  async function syncAgentMode(seq) {
+    const adapter = selectedAdapter();
+    setBanner(errorEl, "");
+    if (!adapter) {
+      joinPanel.hidden = projectBar.hidden = resumeBar.hidden = submitBtn.hidden = true;
+      setBanner(statusEl, "");
+      syncSubmit();
+      return;
+    }
+    if (adapter.mode === "join") {
+      const missingNote = adapter.installed === false ? ` (${adapter.command} not found on PATH.)` : "";
+      joinGuidance.textContent = `${adapter.guidance || "Run /attach pair in a terminal, then watch or call it from Live sessions."}${missingNote}`;
+      joinPanel.hidden = false;
+      projectBar.hidden = resumeBar.hidden = submitBtn.hidden = true;
+      setBanner(statusEl, "");
+      syncSubmit();
+      return;
+    }
+    joinPanel.hidden = true;
+    projectBar.hidden = resumeBar.hidden = submitBtn.hidden = false;
+    const ok = await ensureProjects(seq);
+    if (!ok || destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
+    syncSubmit();
+    if (projectSelect.value) await loadHistory(seq);
+  }
+
+  async function loadChoices() {
+    const seq = ++choiceSeq;
+    const previous = agentSelect.value;
+    projectsLoaded = false;
+    setBanner(errorEl, "");
+    setBanner(statusEl, "Loading agents…");
+    agentSelect.disabled = projectSelect.disabled = resumeSelect.disabled = submitBtn.disabled = true;
+    joinPanel.hidden = projectBar.hidden = resumeBar.hidden = submitBtn.hidden = true;
+    try {
+      const agentsData = await requestJson("/api/agents");
+      if (destroyed || seq !== choiceSeq) return;
+      onCatalog?.(agentsData);
+      adapters = Array.isArray(agentsData?.adapters) ? agentsData.adapters : [];
+      fillSelect(agentSelect, adapters, "No agents available", (a) => ({
+        value: a.id,
+        text: a.name || a.id,
+      }));
+      if (previous && adapters.some((a) => a.id === previous)) agentSelect.value = previous;
+      setBanner(statusEl, "");
+      await syncAgentMode(seq);
+    } catch (err) {
+      if (destroyed || seq !== choiceSeq) return;
+      setBanner(statusEl, "");
+      setBanner(errorEl, err.message || "Failed to load agents.");
+    }
+  }
+
+  agentSelect.addEventListener("change", () => syncAgentMode(++choiceSeq));
+  projectSelect.addEventListener("change", () => {
+    const seq = ++choiceSeq;
     setBanner(errorEl, "");
     syncSubmit();
-    loadHistory();
-  };
-  agentSelect.addEventListener("change", onChoiceChange);
-  projectSelect.addEventListener("change", onChoiceChange);
+    loadHistory(seq);
+  });
   refreshBtn.addEventListener("click", loadChoices);
+  showLiveBtn.addEventListener("click", () => onShowLive?.());
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (!agentSelect.value || !projectSelect.value) return;
+    const adapter = selectedAdapter();
+    if (!adapter || adapter.mode !== "start" || !projectSelect.value) return;
     setBanner(errorEl, "");
     submitBtn.disabled = true;
     submitBtn.textContent = "Starting…";
     try {
-      const body = { agent: agentSelect.value, cwd: projectSelect.value, ...(resumeSelect.value && { resume: resumeSelect.value }) };
+      const body = { agent: adapter.id, cwd: projectSelect.value, ...(resumeSelect.value && { resume: resumeSelect.value }) };
       const target = await requestJson("/api/agents/sessions", { method: "POST", body });
       if (!destroyed) notifyStart?.(target);
     } catch (err) {
