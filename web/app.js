@@ -238,26 +238,30 @@ async function runPushWriteLoop() {
   try {
     while (pushWriteQueued) {
       pushWriteQueued = false;
-      const sub = pushWriteSub || (await getExistingPushSubscription());
+      let rev = pushRevision;
+      let sub = pushWriteSub;
       pushWriteSub = null;
-      if (!sub) {
-        if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
-          state.prefs = { ...state.prefs, pendingSync: false, enrollmentPending: false };
-          persistPrefs();
-        }
-        state.pushStatus = await getPushStatus();
-        state.pushSync = { status: "idle", error: "" };
-        lastOk = false;
-        renderPushButton();
-        renderActiveView();
-        continue;
-      }
-
-      const rev = pushRevision;
-      const payload = toServerPushPrefs(state.prefs);
       state.pushSync = { status: "syncing", error: "" };
       renderActiveView();
       try {
+        if (!sub) sub = await getExistingPushSubscription();
+        if (!sub) {
+          if (!pushWriteSub) pushWriteQueued = false;
+          if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
+            state.prefs = { ...state.prefs, pendingSync: false, enrollmentPending: false };
+            persistPrefs();
+          }
+          state.pushStatus = await getPushStatus();
+          state.pushSync = { status: "idle", error: "" };
+          lastOk = false;
+          renderPushButton();
+          renderActiveView();
+          continue;
+        }
+
+        rev = pushRevision;
+        pushWriteQueued = false;
+        const payload = toServerPushPrefs(state.prefs);
         await postPushSubscription(sub, payload);
         if (pushWriteQueued || pushRevision !== rev) {
           pushWriteQueued = true;
@@ -274,7 +278,7 @@ async function runPushWriteLoop() {
       } catch (err) {
         if (pushWriteQueued || pushRevision !== rev) {
           pushWriteQueued = true;
-          pushWriteSub = sub;
+          if (sub) pushWriteSub = sub;
           continue;
         }
         const msg = err?.message || "Could not sync push preferences.";
@@ -1076,10 +1080,14 @@ dom.pushBtn.addEventListener("click", async () => {
     if (ok) showToast("Push alerts enabled.", "ok");
   } catch (err) {
     const probed = await getPushStatus();
-    state.pushStatus =
-      state.prefs.enrollmentPending && probed.subscribed
-        ? { state: "unsynced", subscribed: true }
-        : probed;
+    if (probed.lookupError && (state.prefs.pendingSync || state.prefs.enrollmentPending)) {
+      state.pushStatus = { state: state.prefs.enrollmentPending ? "unsynced" : "enabled", subscribed: true };
+    } else {
+      state.pushStatus =
+        state.prefs.enrollmentPending && probed.subscribed
+          ? { state: "unsynced", subscribed: true }
+          : { state: probed.state, subscribed: probed.subscribed };
+    }
     renderPushButton();
     renderActiveView();
     showToast(err?.message || "Could not enable push alerts.", "error");
@@ -1262,6 +1270,13 @@ async function boot() {
     state.pushStatus = state.prefs.enrollmentPending ? { state: "unsynced", subscribed: true } : probed;
     if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
       state.pushSync = { status: "unsynced", error: "" };
+    }
+  } else if (probed.lookupError) {
+    if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
+      state.pushStatus = { state: state.prefs.enrollmentPending ? "unsynced" : "enabled", subscribed: true };
+      state.pushSync = { status: "error", error: probed.lookupError };
+    } else {
+      state.pushStatus = { state: probed.state, subscribed: false };
     }
   } else {
     state.pushStatus = probed;

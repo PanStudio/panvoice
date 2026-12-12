@@ -23,9 +23,12 @@ let swRegistrationPromise = null;
 
 export function registerServiceWorker() {
   if (!("serviceWorker" in navigator)) return Promise.resolve(null);
-  swRegistrationPromise ??= navigator.serviceWorker
-    .register("/sw.js", { scope: "/" })
-    .catch(() => null);
+  if (!swRegistrationPromise) {
+    swRegistrationPromise = navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {
+      swRegistrationPromise = null;
+      return null;
+    });
+  }
   return swRegistrationPromise;
 }
 
@@ -36,14 +39,20 @@ export async function getPushStatus() {
   if (Notification.permission === "denied") {
     return { state: "denied", subscribed: false };
   }
+  if (Notification.permission !== "granted") {
+    return { state: "off", subscribed: false };
+  }
   try {
     const reg = await registerServiceWorker();
-    const sub = await reg?.pushManager.getSubscription();
-    if (sub && Notification.permission === "granted") {
+    if (!reg) {
+      return { state: "off", subscribed: false, lookupError: "Service worker unavailable." };
+    }
+    const sub = await reg.pushManager.getSubscription();
+    if (sub) {
       return { state: "enabled", subscribed: true };
     }
-  } catch {
-    // Ignore probe failure and treat as off.
+  } catch (err) {
+    return { state: "off", subscribed: false, lookupError: err?.message || "Could not check push subscription." };
   }
   return { state: "off", subscribed: false };
 }
@@ -84,7 +93,8 @@ export async function requestPushSubscription() {
 export async function getExistingPushSubscription() {
   if (!isPushSupported() || Notification.permission !== "granted") return null;
   const reg = await registerServiceWorker();
-  return (await reg?.pushManager.getSubscription()) || null;
+  if (!reg) throw new Error("Service worker unavailable.");
+  return (await reg.pushManager.getSubscription()) || null;
 }
 
 export async function postPushSubscription(sub, panvoicePrefs = null) {
