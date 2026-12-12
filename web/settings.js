@@ -12,7 +12,7 @@ const VALID_KINDS = new Set(PUSH_KINDS.map((k) => k.id));
 const STORAGE_KEY = "panvoice.device.prefs.v1";
 
 export function defaultPrefs() {
-  return { silent: false, batteryFriendly: false, disabled: [] };
+  return { silent: false, batteryFriendly: false, disabled: [], pendingSync: false, enrollmentPending: false };
 }
 
 function normalizePrefs(raw) {
@@ -31,6 +31,8 @@ function normalizePrefs(raw) {
     silent: Boolean(raw.silent),
     batteryFriendly: Boolean(raw.batteryFriendly),
     disabled,
+    pendingSync: Boolean(raw.pendingSync),
+    enrollmentPending: Boolean(raw.enrollmentPending),
   };
 }
 
@@ -113,17 +115,24 @@ export function renderSettings(
     }
     if (syncState.status === "syncing") {
       parts.push(`<div class="micro-status" data-push-sync-status="syncing">Syncing push preferences to this device…</div>`);
-    } else if (syncState.status === "error") {
+    } else if (syncState.status === "error" || syncState.status === "unsynced") {
+      const detail = syncState.error || "Push preferences have not synced to the daemon yet.";
+      const prefix = storageOk ? "Saved locally, not synced" : "Not synced";
       parts.push(
-        `<div class="inline-error setting-sync-error" data-push-sync-status="error">
-          <span>Saved locally, not synced: ${esc(syncState.error || "Sync failed.")}</span>
+        `<div class="inline-error setting-sync-error" data-push-sync-status="${esc(syncState.status)}">
+          <span>${prefix}: ${esc(detail)}</span>
           <button type="button" class="ghost-btn" data-retry-push-sync>Retry</button>
         </div>`
       );
-    } else if (pushStatus?.state === "enabled" && pushStatus?.subscribed) {
+    } else if (syncState.status === "synced") {
       parts.push(`<div class="micro-status" data-push-sync-status="synced">Push preferences synced for this device.</div>`);
+    } else if (pushStatus?.subscribed) {
+      parts.push(`<div class="micro-status" data-push-sync-status="unknown">Push alerts are active on this browser. Changes sync automatically when updated.</div>`);
     } else {
-      parts.push(`<div class="micro-status" data-push-sync-status="local">Saved on this device. Tap Alerts above to enable and sync push notifications.</div>`);
+      const localCopy = storageOk
+        ? "Saved on this device. Tap Alerts above to enable and sync push notifications."
+        : "Applies until reload. Tap Alerts above to enable and sync push notifications.";
+      parts.push(`<div class="micro-status" data-push-sync-status="local">${localCopy}</div>`);
     }
     return parts.join("");
   }

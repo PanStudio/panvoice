@@ -48,7 +48,7 @@ export async function getPushStatus() {
   return { state: "off", subscribed: false };
 }
 
-export async function enablePush(panvoicePrefs = null) {
+export async function requestPushSubscription() {
   if (!isPushSupported()) {
     throw new Error(
       iosNeedsInstall()
@@ -72,27 +72,22 @@ export async function enablePush(panvoicePrefs = null) {
   const vapidKey = await getPushKey();
   if (!vapidKey) throw new Error("Daemon returned an empty VAPID public key.");
 
-  const sub =
+  return (
     (await reg.pushManager.getSubscription()) ||
     (await reg.pushManager.subscribe({
       userVisibleOnly: true,
       applicationServerKey: urlBase64ToUint8Array(vapidKey),
-    }));
-
-  const payload = panvoicePrefs ? { ...sub.toJSON(), panvoice: panvoicePrefs } : sub.toJSON();
-  await subscribePushOnServer(payload);
-  return { state: "enabled", subscribed: true };
+    }))
+  );
 }
 
-export async function syncPushPrefs(panvoicePrefs) {
-  if (!isPushSupported() || Notification.permission !== "granted") {
-    return { synced: false, subscribed: false };
-  }
+export async function getExistingPushSubscription() {
+  if (!isPushSupported() || Notification.permission !== "granted") return null;
   const reg = await registerServiceWorker();
-  const sub = await reg?.pushManager.getSubscription();
-  if (!sub) {
-    return { synced: false, subscribed: false };
-  }
-  await subscribePushOnServer({ ...sub.toJSON(), panvoice: panvoicePrefs });
-  return { synced: true, subscribed: true };
+  return (await reg?.pushManager.getSubscription()) || null;
+}
+
+export async function postPushSubscription(sub, panvoicePrefs = null) {
+  const payload = panvoicePrefs ? { ...sub.toJSON(), panvoice: panvoicePrefs } : sub.toJSON();
+  await subscribePushOnServer(payload);
 }

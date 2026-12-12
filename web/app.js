@@ -10,7 +10,13 @@ import {
   watchSession,
 } from "./api.js";
 import { CallController } from "./call.js";
-import { enablePush, getPushStatus, registerServiceWorker, syncPushPrefs } from "./push.js";
+import {
+  getExistingPushSubscription,
+  getPushStatus,
+  postPushSubscription,
+  registerServiceWorker,
+  requestPushSubscription,
+} from "./push.js";
 import { loadDevicePrefs, renderSettings, saveDevicePrefs, toServerPushPrefs } from "./settings.js";
 import { renderStartSession } from "./start.js";
 import { renderVoices } from "./voices.js";
@@ -123,8 +129,12 @@ let closeEvents = null;
 let sessionPollTimer = null;
 let sessionsInFlight = null;
 let startSessionMounted = false;
-let pushSyncInFlight = false;
-let pushSyncDirty = false;
+let pushEnableInFlight = false;
+let pushWriteInFlight = false;
+let pushWriteQueued = false;
+let pushWriteSub = null;
+let pushRevision = 0;
+let pushWriteWaiters = [];
 
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
@@ -213,34 +223,89 @@ function persistPrefs() {
   state.storageOk = saveDevicePrefs(state.prefs);
 }
 
-async function queuePushPrefSync() {
-  pushSyncDirty = true;
-  if (pushSyncInFlight) return;
-  pushSyncInFlight = true;
+function schedulePushWrite({ sub = null } = {}) {
+  if (sub) pushWriteSub = sub;
+  pushWriteQueued = true;
+  return new Promise((resolve) => {
+    pushWriteWaiters.push(resolve);
+    if (!pushWriteInFlight) runPushWriteLoop();
+  });
+}
+
+async function runPushWriteLoop() {
+  pushWriteInFlight = true;
+  let lastOk = false;
   try {
-    while (pushSyncDirty) {
-      pushSyncDirty = false;
-      const shouldIndicate = state.pushStatus?.state === "enabled" && state.pushStatus?.subscribed;
-      if (shouldIndicate) {
-        state.pushSync = { status: "syncing", error: "" };
+    while (pushWriteQueued) {
+      pushWriteQueued = false;
+      const sub = pushWriteSub || (await getExistingPushSubscription());
+      pushWriteSub = null;
+      if (!sub) {
+        if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
+          state.prefs = { ...state.prefs, pendingSync: false, enrollmentPending: false };
+          persistPrefs();
+        }
+        state.pushStatus = await getPushStatus();
+        state.pushSync = { status: "idle", error: "" };
+        lastOk = false;
+        renderPushButton();
         renderActiveView();
+        continue;
       }
-      try {
-        const res = await syncPushPrefs(toServerPushPrefs(state.prefs));
-        if (!pushSyncDirty) {
-          state.pushSync = res.synced ? { status: "synced", error: "" } : { status: "idle", error: "" };
-        }
-      } catch (err) {
-        if (!pushSyncDirty) {
-          const msg = err?.message || "Could not sync push preferences.";
-          state.pushSync = { status: "error", error: msg };
-          showToast(`Saved locally, not synced: ${msg}`, "error");
-        }
-      }
+
+      const rev = pushRevision;
+      const payload = toServerPushPrefs(state.prefs);
+      state.pushSync = { status: "syncing", error: "" };
       renderActiveView();
+      try {
+        await postPushSubscription(sub, payload);
+        if (pushWriteQueued || pushRevision !== rev) {
+          pushWriteQueued = true;
+          pushWriteSub = sub;
+          continue;
+        }
+        state.prefs = { ...state.prefs, pendingSync: false, enrollmentPending: false };
+        persistPrefs();
+        state.pushStatus = { state: "enabled", subscribed: true };
+        state.pushSync = { status: "synced", error: "" };
+        lastOk = true;
+        renderPushButton();
+        renderActiveView();
+      } catch (err) {
+        if (pushWriteQueued || pushRevision !== rev) {
+          pushWriteQueued = true;
+          pushWriteSub = sub;
+          continue;
+        }
+        const msg = err?.message || "Could not sync push preferences.";
+        state.prefs = { ...state.prefs, pendingSync: true };
+        persistPrefs();
+        state.pushStatus = state.prefs.enrollmentPending
+          ? { state: "unsynced", subscribed: true }
+          : { state: "enabled", subscribed: true };
+        state.pushSync = { status: "error", error: msg };
+        lastOk = false;
+        renderPushButton();
+        renderActiveView();
+        showToast(state.storageOk ? `Saved locally, not synced: ${msg}` : `Not synced: ${msg}`, "error");
+      }
     }
   } finally {
-    pushSyncInFlight = false;
+    pushWriteInFlight = false;
+    const waiters = pushWriteWaiters;
+    pushWriteWaiters = [];
+    for (const resolve of waiters) resolve(lastOk);
+  }
+}
+
+function updatePushPref(nextPrefs) {
+  pushRevision += 1;
+  const hasSub = Boolean(state.pushStatus?.subscribed || pushEnableInFlight);
+  state.prefs = hasSub ? { ...nextPrefs, pendingSync: true } : nextPrefs;
+  persistPrefs();
+  renderActiveView();
+  if (pushWriteInFlight || (!pushEnableInFlight && state.pushStatus?.subscribed)) {
+    schedulePushWrite();
   }
 }
 
@@ -266,10 +331,7 @@ const settingsView = renderSettings(dom.settingsBody, {
     };
   },
   onToggleSilent() {
-    state.prefs = { ...state.prefs, silent: !state.prefs.silent };
-    persistPrefs();
-    renderActiveView();
-    queuePushPrefSync();
+    updatePushPref({ ...state.prefs, silent: !state.prefs.silent });
   },
   onToggleBattery() {
     state.prefs = { ...state.prefs, batteryFriendly: !state.prefs.batteryFriendly };
@@ -282,13 +344,10 @@ const settingsView = renderSettings(dom.settingsBody, {
     const disabled = new Set(state.prefs.disabled);
     if (disabled.has(kind)) disabled.delete(kind);
     else disabled.add(kind);
-    state.prefs = { ...state.prefs, disabled: [...disabled] };
-    persistPrefs();
-    renderActiveView();
-    queuePushPrefSync();
+    updatePushPref({ ...state.prefs, disabled: [...disabled] });
   },
   onRetrySync() {
-    queuePushPrefSync();
+    if (!pushEnableInFlight || pushWriteInFlight) schedulePushWrite();
   },
   onRefreshSessions() {
     refreshSessions();
@@ -1002,17 +1061,31 @@ dom.callThreadLink.addEventListener("click", () => {
 dom.refreshSessionsBtn.addEventListener("click", refreshSessions);
 
 dom.pushBtn.addEventListener("click", async () => {
+  if (pushEnableInFlight) return;
+  pushEnableInFlight = true;
+  dom.pushBtn.disabled = true;
   try {
-    state.pushStatus = await enablePush(toServerPushPrefs(state.prefs));
-    state.pushSync = { status: "synced", error: "" };
-    renderPushButton();
-    renderActiveView();
-    showToast("Push alerts enabled.", "ok");
+    const sub = await requestPushSubscription();
+    if (state.pushStatus.state !== "enabled" || state.prefs.enrollmentPending) {
+      state.prefs = { ...state.prefs, enrollmentPending: true, pendingSync: true };
+      persistPrefs();
+      state.pushStatus = { state: "unsynced", subscribed: true };
+      renderPushButton();
+    }
+    const ok = await schedulePushWrite({ sub });
+    if (ok) showToast("Push alerts enabled.", "ok");
   } catch (err) {
-    state.pushStatus = await getPushStatus();
+    const probed = await getPushStatus();
+    state.pushStatus =
+      state.prefs.enrollmentPending && probed.subscribed
+        ? { state: "unsynced", subscribed: true }
+        : probed;
     renderPushButton();
     renderActiveView();
     showToast(err?.message || "Could not enable push alerts.", "error");
+  } finally {
+    pushEnableInFlight = false;
+    dom.pushBtn.disabled = false;
   }
 });
 
@@ -1184,7 +1257,19 @@ window.addEventListener("pageshow", () => {
 
 async function boot() {
   registerServiceWorker();
-  state.pushStatus = await getPushStatus();
+  const probed = await getPushStatus();
+  if (probed.subscribed) {
+    state.pushStatus = state.prefs.enrollmentPending ? { state: "unsynced", subscribed: true } : probed;
+    if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
+      state.pushSync = { status: "unsynced", error: "" };
+    }
+  } else {
+    state.pushStatus = probed;
+    if (state.prefs.pendingSync || state.prefs.enrollmentPending) {
+      state.prefs = { ...state.prefs, pendingSync: false, enrollmentPending: false };
+      persistPrefs();
+    }
+  }
   renderPushButton();
   renderSseStatus();
   renderApprovalBadges();
