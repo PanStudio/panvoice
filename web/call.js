@@ -39,17 +39,21 @@ export class CallController {
     this._disconnectTimer = null;
     this._iceTimer = null;
     this._pendingCandidates = [];
+    this._pendingCloses = new Set();
     this._wakeLock = null;
 
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden" && this.isActive()) {
-        this.hangup({ notice: "Call ended because PanVoice moved to the background.", noticeKind: "warn" });
+      if (document.visibilityState !== "hidden") return;
+      if (this.isActive()) {
+        this.hangup({ notice: "Call ended because PanVoice moved to the background.", noticeKind: "warn", immediate: true });
       }
+      this._flushPendingCloses();
     });
     window.addEventListener("pagehide", () => {
       if (this.isActive()) {
-        this.hangup({ notice: "Call ended because the page closed.", noticeKind: "warn" });
+        this.hangup({ notice: "Call ended because the page closed.", noticeKind: "warn", immediate: true });
       }
+      this._flushPendingCloses();
     });
   }
 
@@ -292,7 +296,7 @@ export class CallController {
     this._emit();
   }
 
-  hangup({ notice = "", noticeKind = "info", notifyPeer = true } = {}) {
+  hangup({ notice = "", noticeKind = "info", notifyPeer = true, immediate = false } = {}) {
     this._token += 1;
     this._clearTimers();
     this._stopMeter();
@@ -314,14 +318,28 @@ export class CallController {
       pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
     }
 
+    let closed = false;
+    let closeTimer = null;
     const closeTransport = () => {
+      if (closed) return;
+      closed = true;
+      if (closeTimer !== null) {
+        clearTimeout(closeTimer);
+        closeTimer = null;
+      }
+      this._pendingCloses.delete(closeTransport);
       try { dc?.close(); } catch {}
       try { pc?.close(); } catch {}
     };
 
     if (notifyPeer && dc?.readyState === "open") {
       try { dc.send(JSON.stringify({ type: "hangup" })); } catch {}
-      setTimeout(closeTransport, 80);
+      if (immediate || document.visibilityState === "hidden") {
+        closeTransport();
+      } else {
+        this._pendingCloses.add(closeTransport);
+        closeTimer = setTimeout(closeTransport, 80);
+      }
     } else {
       if (notifyPeer && pcId) deleteOffer(pcId);
       closeTransport();
@@ -470,6 +488,10 @@ export class CallController {
     this._meterSources = [];
     this._meters = {};
     this._spokeAt = this._replyEnd = this._hot = 0;
+  }
+
+  _flushPendingCloses() {
+    for (const close of [...this._pendingCloses]) close();
   }
 
   _clearTimers() {
