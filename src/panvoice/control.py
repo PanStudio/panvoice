@@ -19,7 +19,8 @@ from typing import Any
 import urllib.request
 
 from panvoice import __version__
-from panvoice.agents import AGENTS, AGENTS_BY_ID
+from panvoice.agents import AGENTS
+from panvoice.pancode import find_pancode_bin, sanitize_path
 from panvoice.push import default_state_dir, write_private_file
 
 _SCHEMA_VERSION = 1
@@ -171,8 +172,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     unit_present, unit_exists, env_present = _check_path(unit_path), _check_path(unit_path, False), _check_path(env_path)
     configured, port = unit_present and env_present, _unit_port(unit_path)
     systemctl_bin, journalctl_bin, ts_bin = shutil.which("systemctl"), shutil.which("journalctl"), _find_tailscale()
-    pancode_spec = AGENTS_BY_ID["pancode"]
-    pancode_bin = shutil.which(os.environ.get(pancode_spec.env_override) or pancode_spec.command[0])
+    pancode_bin = find_pancode_bin()
     missing = [n for n, b in (("systemctl", systemctl_bin), ("journalctl", journalctl_bin), ("tailscale", ts_bin), ("pancode", pancode_bin)) if not b]
 
     daemon = _daemon_state(systemctl_bin, unit_present)
@@ -243,11 +243,22 @@ def _render_env(existing: str, updates: dict[str, str]) -> str:
     return "\n".join([*out, *(f"{k}={v}" for k, v in updates.items() if k not in seen)]) + "\n"
 
 
+def _install_path(raw_path: str) -> str:
+    clean = sanitize_path(raw_path)
+    parts = [p for p in clean.split(os.pathsep) if p]
+    local_bin = str(Path.home() / ".local" / "bin")
+    if shutil.which("pancode", path=local_bin):
+        local_norm = os.path.normpath(local_bin)
+        parts = [local_bin, *(p for p in parts if os.path.normpath(os.path.expanduser(p)) != local_norm)]
+    return os.pathsep.join(parts)
+
+
 def _preflight() -> None:
     print("Preflight:")
     for spec in AGENTS:
         exe = spec.command[0]
-        print(f"  {exe}: ok ({found})" if (found := shutil.which(exe)) else f"  {exe}: missing ({spec.install_hint})")
+        found = find_pancode_bin() if spec.id == "pancode" else shutil.which(os.environ.get(spec.env_override) or exe)
+        print(f"  {exe}: ok ({found})" if found else f"  {exe}: missing ({spec.install_hint})")
     lemonade = (os.environ.get("PANVOICE_LEMONADE_URL") or _DEFAULT_LEMONADE_URL).rstrip("/")
     try:
         urllib.request.urlopen(f"{lemonade}/models", timeout=2).close()
@@ -265,7 +276,7 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not (1 <= args.port <= 65535):
         return fail(f"Invalid port: {args.port}; expected 1-65535.")
     ts_bin = _find_tailscale()
-    detected_login, dns_name = _tailscale_status(ts_bin) if ts_bin else (None, None)
+    detected_login, dns_name = _tailscale_status(ts_bin) if ts_bin and (not args.allow or not args.no_serve) else (None, None)
     login = args.allow or detected_login
     if not login:
         return fail("Could not find tailscale or detect your tailnet login; pass --allow <login> or install Tailscale.")
@@ -298,7 +309,10 @@ def cmd_install(args: argparse.Namespace) -> int:
         return fail("tailscale not found")
     try:
         existing_env = env_path.read_text(encoding="utf-8", errors="replace") if _check_path(env_path) else ""
-        env_text = _render_env(existing_env, {"PANVOICE_ALLOW": login, "PATH": os.environ.get("PATH", "")})
+        env_updates = {"PANVOICE_ALLOW": login, "PATH": _install_path(os.environ.get("PATH", ""))}
+        if pancode_override := os.environ.get("PANVOICE_PANCODE", "").strip():
+            env_updates["PANVOICE_PANCODE"] = pancode_override
+        env_text = _render_env(existing_env, env_updates)
         unit_text = f"[Unit]\nDescription=PanVoice daemon\n\n[Service]\nType=simple\nEnvironmentFile={env_path}\nExecStart={exe} serve --port {args.port}\nRestart=on-failure\nRestartSec=2\nKillMode=control-group\nUMask=0077\n\n[Install]\nWantedBy=default.target\n"
         write_private_file(env_path, env_text.encode("utf-8"))
         unit_path.parent.mkdir(parents=True, exist_ok=True)

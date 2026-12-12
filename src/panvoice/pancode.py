@@ -50,20 +50,49 @@ logger = logging.getLogger(__name__)
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
-_LOCAL_BIN = str(Path.home() / ".local" / "bin")
+_SELF_BIN_PARTS = (".local", "state", "pancode", "self-bin")
 
 
 class SessionConflictError(LineError):
     """Raised when a host session request conflicts with a live session owner."""
 
 
+def _is_pancode_self_bin(entry: str) -> bool:
+    if not entry:
+        return False
+    norm = Path(os.path.normpath(os.path.expanduser(entry)))
+    parts = norm.parts
+    n = len(_SELF_BIN_PARTS)
+    if any(parts[i : i + n] == _SELF_BIN_PARTS for i in range(len(parts) - n + 1)):
+        return True
+    if xdg_state := os.environ.get("XDG_STATE_HOME", "").strip():
+        xdg_self_bin = Path(os.path.normpath(os.path.expanduser(xdg_state))) / "pancode" / "self-bin"
+        if norm.is_relative_to(xdg_self_bin):
+            return True
+    return False
+
+
+def sanitize_path(path_value: str) -> str:
+    """Strip PanCode's ephemeral per-session self-bin shims from PATH while preserving other entries."""
+    return os.pathsep.join(p for p in path_value.split(os.pathsep) if p and not _is_pancode_self_bin(p))
+
+
+def find_pancode_bin(path_value: str | None = None) -> str | None:
+    """Resolve pancode from PANVOICE_PANCODE, ~/.local/bin launcher, or sanitized PATH."""
+    raw_path = os.environ.get("PATH", "") if path_value is None else path_value
+    clean_path = sanitize_path(raw_path)
+    if override := os.environ.get("PANVOICE_PANCODE", "").strip():
+        return shutil.which(override, path=clean_path)
+    local_bin = str(Path.home() / ".local" / "bin")
+    local_norm = os.path.normpath(local_bin)
+    rest = [p for p in clean_path.split(os.pathsep) if p and os.path.normpath(os.path.expanduser(p)) != local_norm]
+    return shutil.which("pancode", path=os.pathsep.join([local_bin, *rest]))
+
+
 def resolve_pancode_bin() -> str:
     if override := os.environ.get("PANVOICE_PANCODE", "").strip():
         return override
-    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    if _LOCAL_BIN not in parts:
-        parts.insert(0, _LOCAL_BIN)
-    return shutil.which("pancode", path=os.pathsep.join(parts)) or "pancode"
+    return find_pancode_bin() or "pancode"
 
 
 def _cli_error_info(out: bytes, err: bytes, code: int | None) -> tuple[str | None, str]:
@@ -82,7 +111,7 @@ def _cli_error_info(out: bytes, err: bytes, code: int | None) -> tuple[str | Non
 
 def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> list[str]:
     if host is None:
-        return [pancode, *args]
+        return [resolve_pancode_bin() if pancode == "pancode" else pancode, *args]
     # A non-interactive ssh shell skips the profile that puts PanCode's installer dir on PATH.
     remote = f'PATH="$HOME/.local/bin:$PATH" exec {shlex.join([pancode, *args])}'
     return ["ssh", "-T", "-o", "BatchMode=yes", host, remote]
