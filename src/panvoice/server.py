@@ -627,6 +627,7 @@ def create_app() -> FastAPI:
     webrtc_handler = SmallWebRTCRequestHandler()
     call_tasks: set[asyncio.Task[None]] = set()
     call_lines: set[Line] = set()
+    call_pcs: dict[str, tuple[SmallWebRTCConnection, asyncio.Task[None]]] = {}
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -690,7 +691,15 @@ def create_app() -> FastAPI:
 
             task = asyncio.create_task(_run())
             call_tasks.add(task)
-            task.add_done_callback(call_tasks.discard)
+            call_pcs[connection.pc_id] = (connection, task)
+
+            def _cleanup_call(done_task: asyncio.Task[None], pc_id: str = connection.pc_id) -> None:
+                call_tasks.discard(done_task)
+                entry = call_pcs.get(pc_id)
+                if entry is not None and entry[1] is done_task:
+                    call_pcs.pop(pc_id, None)
+
+            task.add_done_callback(_cleanup_call)
 
         req = SmallWebRTCRequest(sdp=body.sdp, type=body.type, pc_id=body.pc_id)
         try:
@@ -712,6 +721,20 @@ def create_app() -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"status": "success"}
+
+    @app.delete("/api/offer")
+    async def offer_delete(pc_id: str) -> dict[str, bool]:
+        entry = call_pcs.pop(pc_id, None)
+        if entry is None:
+            return {"closed": False}
+        connection, task = entry
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+        with suppress(Exception):
+            await connection.disconnect()
+        return {"closed": True}
 
     @app.get("/api/sessions")
     async def sessions() -> dict[str, list[dict[str, Any]]]:

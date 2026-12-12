@@ -134,7 +134,12 @@ def _install(args: argparse.Namespace) -> int:
         f"Restart=on-failure\nRestartSec=2\nKillMode=control-group\nUMask=0077\n\n"
         f"[Install]\nWantedBy=default.target\n"
     )
-    sys_cmds = (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "panvoice.service"])
+    # `restart` starts an inactive unit and reloads an already-running one after `--force` or an upgrade.
+    sys_cmds = (
+        ["systemctl", "--user", "daemon-reload"],
+        ["systemctl", "--user", "enable", "panvoice.service"],
+        ["systemctl", "--user", "restart", "panvoice.service"],
+    )
     serve_cmd = [ts_bin or "tailscale", "serve", "--bg", f"http://127.0.0.1:{args.port}"]
     if args.dry_run:
         print(f"[dry-run] write {env_path} (0600)\n[dry-run] write {unit_path} (0644)")
