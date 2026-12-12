@@ -78,19 +78,33 @@ export function renderVoices(container, showToast) {
     draw();
   }
 
+  function stopPreview() {
+    audio.pause();
+    if (audio.hasAttribute?.("src")) {
+      audio.removeAttribute("src");
+      audio.load?.();
+    } else if (audio.src) {
+      audio.src = "";
+    }
+    if (playing) {
+      playing = "";
+      draw();
+    }
+  }
+
   function play(voice) {
     const stop = playing === voice;
-    audio.pause();
-    playing = stop ? "" : voice;
+    stopPreview();
     if (!stop) {
+      playing = voice;
       audio.src = `/api/voice/sample?voice=${encodeURIComponent(voice)}`;
       audio.play().catch(() => {
         playing = "";
         showToast("Could not play the sample.", "error");
         draw();
       });
+      draw();
     }
-    draw();
   }
 
   const ended = () => {
@@ -99,6 +113,10 @@ export function renderVoices(container, showToast) {
   };
   audio.addEventListener("ended", ended);
   audio.addEventListener("error", ended);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") stopPreview();
+  });
+  window.addEventListener("pagehide", stopPreview);
 
   container.addEventListener("click", (event) => {
     const d = event.target.closest("button")?.dataset;

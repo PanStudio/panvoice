@@ -109,6 +109,10 @@ const dom = {
 
 let toastTimer = null;
 let callTickTimer = null;
+let closeEvents = null;
+let sessionPollTimer = null;
+let sessionsInFlight = null;
+let startSessionMounted = false;
 
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
@@ -574,7 +578,7 @@ function renderThread() {
   }
 }
 
-function applyRoute() {
+function applyRoute({ refresh = true } = {}) {
   const route = parseRoute();
   if (route.view === "thread" && !route.session) return navigate("inbox");
   state.route = route;
@@ -596,15 +600,16 @@ function applyRoute() {
     );
   }
 
+  const visible = document.visibilityState === "visible";
   if (route.view === "inbox") {
     renderInbox();
-    refreshSessions();
+    if (refresh && visible) refreshSessions();
   } else if (route.view === "thread") {
     dom.threadError.hidden = true;
     renderThread();
-    if (!isCallable(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
+    if (visible && !isCallable(route.session)) handleWatch(route.session, resolveHost(route.session), { silent: true });
   } else if (route.view === "voices") {
-    loadVoices();
+    if (visible) loadVoices();
   } else {
     renderCall();
   }
@@ -619,8 +624,11 @@ function handleEvent(ev) {
   }
 
   const replayed =
-    (ev.type === "approval" && ev.request_id && state.approvals.has(ev.request_id)) ||
-    (ev.type === "question" && ev.request_id && state.questions.has(ev.request_id));
+    (ev.type === "approval" || ev.type === "question") &&
+    ev.request_id &&
+    (state.approvals.has(ev.request_id) ||
+      state.questions.has(ev.request_id) ||
+      state.feed.some((m) => m.type === ev.type && m.request_id === ev.request_id));
   // A streamed talk reply arrives as one said event per clause, each carrying the whole reply so far.
   const sameTalk = (m) => ev.talk && m.talk === ev.talk;
   const streamed = ev.type === "said" && state.feed.find(sameTalk);
@@ -669,24 +677,30 @@ function handleEvent(ev) {
 }
 
 async function refreshSessions() {
-  try {
-    state.sessions = await listSessions();
-    state.sessionsError = "";
-    for (const m of state.meta.values()) m.watched = m.callable = false;
-    for (const s of state.sessions) {
-      const m = getMeta(s.id);
-      if (s.watched) {
-        m.watched = true;
-        if (typeof s.watched_at === "number") m.watchedAt = s.watched_at;
+  if (sessionsInFlight) return sessionsInFlight;
+  sessionsInFlight = (async () => {
+    try {
+      state.sessions = await listSessions();
+      state.sessionsError = "";
+      for (const m of state.meta.values()) m.watched = m.callable = false;
+      for (const s of state.sessions) {
+        const m = getMeta(s.id);
+        if (s.watched) {
+          m.watched = true;
+          if (typeof s.watched_at === "number") m.watchedAt = s.watched_at;
+        }
+        if (s.callable) m.callable = true;
       }
-      if (s.callable) m.callable = true;
+    } catch (err) {
+      state.sessionsError = err?.message || "Could not load sessions.";
+    } finally {
+      sessionsInFlight = null;
     }
-  } catch (err) {
-    state.sessionsError = err?.message || "Could not load sessions.";
-  }
-  syncIdleCallTarget();
-  renderCall();
-  renderActiveView();
+    syncIdleCallTarget();
+    renderCall();
+    renderActiveView();
+  })();
+  return sessionsInFlight;
 }
 
 async function handleWatch(sessionId, host = null, { silent = false } = {}) {
@@ -877,7 +891,7 @@ dom.threadInput.addEventListener("keydown", (event) => {
   }
 });
 
-window.addEventListener("hashchange", applyRoute);
+window.addEventListener("hashchange", () => applyRoute());
 
 if ("serviceWorker" in navigator) {
   navigator.serviceWorker.addEventListener("message", ({ data: msg }) => {
@@ -892,26 +906,92 @@ if ("serviceWorker" in navigator) {
   });
 }
 
+function ensureStartSession() {
+  if (startSessionMounted) return;
+  startSessionMounted = true;
+  renderStartSession($("start-session"), async (target) => {
+    await refreshSessions();
+    if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
+  });
+}
+
+function stopSessionPoll() {
+  if (sessionPollTimer === null) return;
+  clearInterval(sessionPollTimer);
+  sessionPollTimer = null;
+}
+
+function startSessionPoll() {
+  if (sessionPollTimer !== null || document.visibilityState !== "visible") return;
+  sessionPollTimer = setInterval(() => {
+    if (document.visibilityState === "visible") refreshSessions();
+  }, SESSION_POLL_MS);
+}
+
+function stopLive() {
+  if (closeEvents) {
+    const close = closeEvents;
+    closeEvents = null;
+    close();
+  }
+  stopSessionPoll();
+  state.sseStatus = "closed";
+  renderSseStatus();
+}
+
+function startLive({ refresh = true } = {}) {
+  if (document.visibilityState !== "visible") return;
+  const wasLive = closeEvents !== null;
+  ensureStartSession();
+  if (!closeEvents) {
+    closeEvents = connectEvents({
+      onEvent: handleEvent,
+      onStatus(status) {
+        state.sseStatus = status;
+        if (status === "open") {
+          state.approvals.clear();
+          state.questions.clear();
+          state.deciding.clear();
+          state.replying.clear();
+          renderApprovalBadges();
+          renderActiveView({ includeCall: true });
+        }
+        renderSseStatus();
+      },
+    });
+  }
+  startSessionPoll();
+  if (refresh && !wasLive) {
+    refreshSessions();
+    if (state.route.view === "voices") loadVoices();
+    else if (state.route.view === "thread" && !isCallable(state.route.session)) {
+      handleWatch(state.route.session, resolveHost(state.route.session), { silent: true });
+    }
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") startLive();
+  else stopLive();
+});
+window.addEventListener("pagehide", stopLive);
+window.addEventListener("pageshow", () => {
+  if (document.visibilityState === "visible") startLive();
+});
+
 async function boot() {
   registerServiceWorker();
   state.pushStatus = await getPushStatus();
   renderPushButton();
   renderSseStatus();
   renderApprovalBadges();
-  applyRoute();
-  refreshSessions();
-  renderStartSession($("start-session"), async (target) => {
-    await refreshSessions();
-    if (await handleWatch(target.session_id, null, { silent: true })) navigate("thread", target.session_id);
-  });
-  connectEvents({
-    onEvent: handleEvent,
-    onStatus(status) {
-      state.sseStatus = status;
-      renderSseStatus();
-    },
-  });
-  setInterval(() => document.visibilityState === "visible" && refreshSessions(), SESSION_POLL_MS);
+  applyRoute({ refresh: false });
+  if (document.visibilityState === "visible") {
+    startLive({ refresh: true });
+  } else {
+    state.sseStatus = "closed";
+    renderSseStatus();
+  }
 }
 
 boot();

@@ -285,9 +285,18 @@ export class CallController {
     this._clearTimers();
     this._stopMeter();
 
-    const { _dc: dc, _pc: pc, _localStream: localStream } = this;
-    this._dc = this._pc = this._pcId = this._localStream = null;
+    const { _dc: dc, _pc: pc, _localStream: localStream, _audioCtx: audioCtx } = this;
+    this._dc = this._pc = this._pcId = this._localStream = this._audioCtx = null;
     this._pendingCandidates = [];
+
+    if (audioCtx && audioCtx.state !== "closed") {
+      try { audioCtx.close()?.catch?.(() => {}); } catch {}
+    }
+
+    localStream?.getTracks().forEach((t) => {
+      t.enabled = false;
+      t.stop();
+    });
 
     if (pc) {
       pc.onicecandidate = pc.ontrack = pc.onconnectionstatechange = pc.oniceconnectionstatechange = null;
@@ -296,11 +305,9 @@ export class CallController {
     const closeTransport = () => {
       try { dc?.close(); } catch {}
       try { pc?.close(); } catch {}
-      localStream?.getTracks().forEach((t) => t.stop());
     };
 
     if (notifyPeer && dc?.readyState === "open") {
-      localStream?.getAudioTracks().forEach((t) => { t.enabled = false; });
       try { dc.send(JSON.stringify({ type: "hangup" })); } catch {}
       setTimeout(closeTransport, 80);
     } else {
