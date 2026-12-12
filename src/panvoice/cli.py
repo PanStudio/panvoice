@@ -8,18 +8,13 @@ the same line a phone call or a push reply uses.
 
 import argparse
 import asyncio
-import getpass
 import json
 import os
-import shlex
-import shutil
-import subprocess
 import sys
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
-from panvoice import __version__
+from panvoice import __version__, control
 from panvoice.line import (
     SPEAK_INSTRUCTION,
     Answer,
@@ -37,130 +32,14 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine, list_sessions
-from panvoice.push import default_state_dir, write_private_file
+from panvoice.push import default_state_dir
 
-_DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 _SPEAK_TOOL = {
     "name": "speak",
     "description": "Say this to the operator on their phone call: one or two short spoken sentences, first person, no code or paths.",
     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
     "annotations": {"title": "Speak to the operator", "readOnlyHint": True, "openWorldHint": False},
 }
-_WSL_TAILSCALE = Path("/mnt/c/Program Files/Tailscale/tailscale.exe")
-
-
-def _find_tailscale() -> str | None:
-    return shutil.which("tailscale") or shutil.which("tailscale.exe") or (str(_WSL_TAILSCALE) if _WSL_TAILSCALE.is_file() else None)
-
-
-def _tailscale_status(ts_bin: str) -> tuple[str | None, str | None]:
-    proc = subprocess.run([ts_bin, "status", "--json"], capture_output=True, text=True, timeout=10)
-    if proc.returncode != 0:
-        return None, None
-    data = json.loads(proc.stdout)
-    self_info = data.get("Self") or {}
-    login = (data.get("User") or {}).get(str(self_info.get("UserID", "")), {}).get("LoginName") or None
-    return login, (self_info.get("DNSName") or "").rstrip(".") or None
-
-
-def _serve_url(ts_bin: str, port: int, dns_name: str | None) -> str | None:
-    proc = subprocess.run([ts_bin, "serve", "status", "--json"], capture_output=True, text=True, timeout=10)
-    target = f"http://127.0.0.1:{port}"
-    if proc.returncode == 0 and proc.stdout.strip():
-        for host_port, cfg in ((json.loads(proc.stdout) or {}).get("Web") or {}).items():
-            if any((h or {}).get("Proxy") == target for h in ((cfg or {}).get("Handlers") or {}).values()):
-                return f"https://{host_port.removesuffix(':443')}"
-    return f"https://{dns_name}" if dns_name else None
-
-
-def _render_env(existing: str, updates: dict[str, str]) -> str:
-    seen: set[str] = set()
-    out: list[str] = []
-    for line in existing.splitlines():
-        k, sep, _ = line.partition("=")
-        k = k.strip()
-        if sep and k in updates and not k.startswith("#"):
-            out.append(f"{k}={updates[k]}")
-            seen.add(k)
-        else:
-            out.append(line)
-    return "\n".join([*out, *(f"{k}={v}" for k, v in updates.items() if k not in seen)]) + "\n"
-
-
-def _preflight() -> None:
-    print("Preflight:")
-    for name, fix in (
-        ("pancode", "install PanCode and add it to PATH"),
-        ("claude-agent-acp", "npm install -g @agentclientprotocol/claude-agent-acp"),
-        ("codex-acp", "npm install -g @agentclientprotocol/codex-acp"),
-    ):
-        found = shutil.which(name)
-        print(f"  {name}: ok ({found})" if found else f"  {name}: missing ({fix})")
-    lemonade = (os.environ.get("PANVOICE_LEMONADE_URL") or _DEFAULT_LEMONADE_URL).rstrip("/")
-    try:
-        urllib.request.urlopen(f"{lemonade}/models", timeout=2).close()
-        print(f"  lemonade: ok ({lemonade})")
-    except OSError:
-        print(f"  lemonade: missing (start Lemonade at {lemonade} or set PANVOICE_LEMONADE_URL)")
-    user = os.environ.get("USER") or getpass.getuser()
-    linger = subprocess.run(["loginctl", "show-user", user, "-p", "Linger"], capture_output=True, text=True)
-    print("  linger: ok (Linger=yes)" if linger.returncode == 0 and "Linger=yes" in linger.stdout else f"  linger: missing (run: loginctl enable-linger {user})")
-
-
-def _run_checked(cmd: list[str]) -> int:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    if proc.returncode != 0:
-        print(f"{shlex.join(cmd)} failed: {proc.stderr.strip()}", file=sys.stderr)
-    return proc.returncode
-
-
-def _install(args: argparse.Namespace) -> int:
-    ts_bin = _find_tailscale()
-    detected_login, dns_name = _tailscale_status(ts_bin) if ts_bin else (None, None)
-    login = args.allow or detected_login
-    if not login:
-        print("Could not find tailscale or detect your tailnet login; pass --allow <login> or install Tailscale.", file=sys.stderr)
-        return 1
-    cfg = Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
-    env_path, unit_path = cfg / "panvoice" / "env", cfg / "systemd" / "user" / "panvoice.service"
-    if unit_path.exists() and not args.force:
-        print(f"Refusing to overwrite existing unit at {unit_path}; pass --force to replace it.", file=sys.stderr)
-        return 1
-    exe = os.path.abspath(sys.argv[0])  # the console script that is running, from a uv tool or a checkout venv
-    env_text = _render_env(env_path.read_text(encoding="utf-8") if env_path.exists() else "", {"PANVOICE_ALLOW": login, "PATH": os.environ.get("PATH", "")})
-    unit_text = (
-        f"[Unit]\nDescription=PanVoice daemon\n\n"
-        f"[Service]\nType=simple\nEnvironmentFile={env_path}\nExecStart={exe} serve --port {args.port}\n"
-        f"Restart=on-failure\nRestartSec=2\nKillMode=control-group\nUMask=0077\n\n"
-        f"[Install]\nWantedBy=default.target\n"
-    )
-    sys_cmds = (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "panvoice.service"])
-    serve_cmd = [ts_bin or "tailscale", "serve", "--bg", f"http://127.0.0.1:{args.port}"]
-    if args.dry_run:
-        print(f"[dry-run] write {env_path} (0600)\n[dry-run] write {unit_path} (0644)")
-        for cmd in (() if args.no_start else sys_cmds) + (() if args.no_serve else (serve_cmd,)):
-            print(f"[dry-run] run: {shlex.join(cmd)}")
-        if not args.no_serve and dns_name:
-            print(f"[dry-run] url: https://{dns_name}")
-        _preflight()
-        return 0
-    write_private_file(env_path, env_text.encode())
-    unit_path.parent.mkdir(parents=True, exist_ok=True)
-    unit_path.write_text(unit_text, encoding="utf-8")
-    print(f"Wrote {env_path}\nWrote {unit_path}")
-    for cmd in () if args.no_start else sys_cmds:
-        if rc := _run_checked(cmd):
-            return rc
-    _preflight()
-    if not args.no_serve:
-        if not ts_bin:
-            print("Tailscale CLI not found; skipped tailscale serve.", file=sys.stderr)
-            return 1
-        if rc := _run_checked(serve_cmd):
-            return rc
-        if url := _serve_url(ts_bin, args.port, dns_name):
-            print(f"Ready: {url}")
-    return 0
 
 
 async def _sessions(hosts: list[str | None]) -> int:
@@ -310,6 +189,8 @@ def main() -> int:
     p = sub.add_parser("serve", help="run the PanVoice daemon")
     p.add_argument("--host", default="127.0.0.1", help="bind host")
     p.add_argument("--port", type=int, default=8765, help="bind port")
+    p = sub.add_parser("status", help="show PanVoice daemon status and readiness")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     p = sub.add_parser("install", help="configure the PanVoice systemd user service and Tailscale Serve")
     p.add_argument("--port", type=int, default=8765, help="daemon port")
     p.add_argument("--allow", help="Tailscale login to allow")
@@ -317,14 +198,25 @@ def main() -> int:
     p.add_argument("--no-start", action="store_true", help="skip systemctl daemon-reload and enable")
     p.add_argument("--no-serve", action="store_true", help="skip tailscale serve")
     p.add_argument("--dry-run", action="store_true", help="print actions without writing or running")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p = sub.add_parser("restart", help="restart the PanVoice systemd user service")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    p = sub.add_parser("logs", help="show recent redacted PanVoice service logs")
+    p.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     sub.add_parser("mcp", help="run the PanVoice stdio MCP server")
     args = parser.parse_args()
     if args.cmd == "mcp":
         return _mcp()
     if args.cmd == "sessions":
         return asyncio.run(_sessions([None, *(args.host or [])]))
+    if args.cmd == "status":
+        return control.cmd_status(args)
     if args.cmd == "install":
-        return _install(args)
+        return control.cmd_install(args)
+    if args.cmd == "restart":
+        return control.cmd_restart(args)
+    if args.cmd == "logs":
+        return control.cmd_logs(args)
     if args.cmd == "serve":
         import uvicorn
         from panvoice.server import create_app
