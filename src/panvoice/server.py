@@ -111,6 +111,14 @@ def _default_web_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "web"
 
 
+class _WebFiles(StaticFiles):
+    async def get_response(self, path: str, scope: dict[str, Any]) -> Response:
+        response = await super().get_response(path, scope)
+        # Revalidate the shell and its modules together, even outside the service worker.
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 class IdentityMiddleware:
     """Authorize allowlisted Tailscale logins, or headerless loopback when PANVOICE_DEV=1.
 
@@ -901,6 +909,8 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"ok": True}
 
-    web_dir = _default_web_dir()
-    app.mount("/", StaticFiles(directory=web_dir, html=True, check_dir=False), name="web")
+    web = _WebFiles(directory=_default_web_dir(), html=True, check_dir=False)
+    # A fresh base path moves every relative import off the old, already cached URLs.
+    app.mount("/assets", web, name="assets")
+    app.mount("/", web, name="web")
     return app

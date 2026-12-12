@@ -1,15 +1,15 @@
-const CACHE_NAME = "panvoice-shell-v6";
+const CACHE_NAME = "panvoice-shell-v7";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
-  "/styles.css",
-  "/app.js",
-  "/start.js",
-  "/voices.js",
-  "/settings.js",
-  "/api.js",
-  "/call.js",
-  "/push.js",
+  "/assets/styles.css",
+  "/assets/app.js",
+  "/assets/start.js",
+  "/assets/voices.js",
+  "/assets/settings.js",
+  "/assets/api.js",
+  "/assets/call.js",
+  "/assets/push.js",
   "/manifest.webmanifest",
   "/icons/icon.svg",
   "/icons/icon-192.png",
@@ -17,8 +17,9 @@ const SHELL_ASSETS = [
 ];
 
 self.addEventListener("install", (event) => {
+  const requests = SHELL_ASSETS.map((url) => new Request(url, { cache: "reload" }));
   event.waitUntil(
-    caches.open(CACHE_NAME).then((c) => c.addAll(SHELL_ASSETS)).catch(() => {}).then(() => self.skipWaiting())
+    caches.open(CACHE_NAME).then((c) => c.addAll(requests)).catch(() => {}).then(() => self.skipWaiting())
   );
 });
 
