@@ -10,7 +10,9 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     TTSSpeakFrame,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.utils.asyncio.task_manager import TaskManager
 
 from panvoice.line import (
     Answer,
@@ -22,10 +24,13 @@ from panvoice.line import (
     Manifest,
     ManifestChanged,
     Option,
+    Phase,
     Question,
     QuestionClosed,
     QuestionOpened,
     RunEvent,
+    Said,
+    Talk,
     TalkDone,
     Target,
     voice_approvable,
@@ -226,3 +231,151 @@ async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
         assert not line._talks
     finally:
         await line.close()
+
+
+@pytest.mark.asyncio
+async def test_router_talk_immediate_slow_ack_dedup_barge_in_and_errors():
+    class _StubLine:
+        def __init__(self) -> None:
+            self.target = Target("s1")
+            self._events: asyncio.Queue = asyncio.Queue()
+            self.cancelled: list[str] = []
+            self.handler = None
+
+        async def talk(self, text: str, channel: str) -> Talk:
+            talk = Talk(f"t-{text}", lambda: self._on_cancel(talk))
+            self.handler(text, talk)
+            return talk
+
+        async def _on_cancel(self, talk: Talk) -> None:
+            self.cancelled.append(talk.id)
+
+        async def events(self):
+            while True:
+                ev = await self._events.get()
+                yield ev
+                if isinstance(ev, Closed):
+                    return
+
+    async def _run_bridge(line: _StubLine):
+        bridge = LineBridge(line, Manifest(frozenset({"talk", "say"})))
+        bridge._task_manager = TaskManager(loop=asyncio.get_running_loop())
+        spoken: list[str] = []
+        spoke_event = asyncio.Event()
+
+        async def _capture(frame, direction=FrameDirection.DOWNSTREAM):
+            if isinstance(frame, TTSSpeakFrame):
+                spoken.append(frame.text)
+                spoke_event.set()
+
+        bridge.push_frame = _capture  # type: ignore[method-assign]
+        return bridge, spoken, spoke_event
+
+    async def _wait_count(spoken: list[str], spoke_event: asyncio.Event, count: int) -> None:
+        while len(spoken) < count:
+            spoke_event.clear()
+            await asyncio.wait_for(spoke_event.wait(), timeout=2.0)
+
+    # 1. Immediate reply speaks directly with no ack.
+    line = _StubLine()
+
+    def _immediate(text: str, talk: Talk) -> None:
+        talk.feed("Direct reply.")
+        talk.finish(TalkDone("Direct reply.", "answered"))
+
+    line.handler = _immediate
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="status?", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        await asyncio.gather(*list(bridge._tasks))
+        assert spoken == ["Direct reply."]
+    finally:
+        await bridge.cleanup()
+
+    # 2. Slow stream speaks cached ack before first clause, drops a leading bare ack, and preserves all real clauses.
+    line = _StubLine()
+    held_talk: list[Talk] = []
+    line.handler = lambda _text, talk: held_talk.append(talk)
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="what failed?", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        assert spoken == ["Let me check."]
+        held_talk[0].feed("On it.")
+        held_talk[0].feed("First clause.")
+        held_talk[0].feed("Second clause.")
+        held_talk[0].finish(TalkDone("On it. First clause. Second clause.", "answered"))
+        await _wait_count(spoken, spoke_event, 3)
+        await asyncio.gather(*list(bridge._tasks))
+        assert spoken == ["Let me check.", "First clause.", "Second clause."]
+    finally:
+        await bridge.cleanup()
+
+    # 3. Slow stream whose first clause is real content preserves it after the ack.
+    line = _StubLine()
+    held_talk = []
+    line.handler = lambda _text, talk: held_talk.append(talk)
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="run build", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        assert spoken == ["On it."]
+        held_talk[0].feed("The build is green.")
+        held_talk[0].finish(TalkDone("The build is green.", "answered"))
+        await _wait_count(spoken, spoke_event, 2)
+        await asyncio.gather(*list(bridge._tasks))
+        assert spoken == ["On it.", "The build is green."]
+    finally:
+        await bridge.cleanup()
+
+    # 4. Barge-in during slow stream cancels talk while preserving the steered turn's answer.
+    line = _StubLine()
+    held_talk = []
+    line.handler = lambda _text, talk: held_talk.append(talk)
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    consumer = asyncio.create_task(bridge._consume_events())
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="deploy it", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        assert spoken == ["On it."]
+        await bridge.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+        assert line.cancelled == [held_talk[0].id]
+        held_talk[0].finish(TalkDone("", "steered", "turn-1"))
+        await asyncio.gather(*list(bridge._tasks))
+        line._events.put_nowait(Phase("streaming"))
+        line._events.put_nowait(Said("Steered result ready.", "response"))
+        line._events.put_nowait(Phase("idle"))
+        await _wait_count(spoken, spoke_event, 2)
+        assert spoken == ["On it.", "Steered result ready."]
+    finally:
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+        await bridge.cleanup()
+
+    # 5. Immediate and delayed talk errors both surface cleanly.
+    line = _StubLine()
+    line.handler = lambda _text, talk: talk.finish(LineError("immediate fail"))
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="bad", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        await asyncio.gather(*list(bridge._tasks))
+        assert spoken == ["immediate fail"]
+    finally:
+        await bridge.cleanup()
+
+    line = _StubLine()
+    held_talk = []
+    line.handler = lambda _text, talk: held_talk.append(talk)
+    bridge, spoken, spoke_event = await _run_bridge(line)
+    try:
+        await bridge.process_frame(LLMContextUserTurnFrame(text="slow bad", timestamp=""), FrameDirection.DOWNSTREAM)
+        await _wait_count(spoken, spoke_event, 1)
+        assert spoken == ["On it."]
+        held_talk[0].finish(LineError("slow fail"))
+        await _wait_count(spoken, spoke_event, 2)
+        await asyncio.gather(*list(bridge._tasks))
+        assert spoken == ["On it.", "slow fail"]
+    finally:
+        await bridge.cleanup()
