@@ -69,6 +69,8 @@ export const postOffer = ({ sdp, type, pc_id, session, host }) =>
   });
 export const patchOffer = (pcId, candidates) =>
   requestJson("/api/offer", { method: "PATCH", body: { pc_id: pcId, candidates } });
+export const deleteOffer = (pcId) =>
+  fetch(`/api/offer?pc_id=${encodeURIComponent(pcId)}`, { method: "DELETE", keepalive: true }).catch(() => {});
 export const getPushKey = () => requestJson("/api/push/key").then((d) => String(d?.publicKey || "").trim());
 export const subscribePushOnServer = (subscription) =>
   requestJson("/api/push/subscribe", { method: "POST", body: { subscription } });

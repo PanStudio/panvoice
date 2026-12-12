@@ -1,4 +1,4 @@
-import { patchOffer, postOffer } from "./api.js";
+import { deleteOffer, patchOffer, postOffer } from "./api.js";
 
 const PING_INTERVAL_MS = 1000;
 const ICE_BATCH_MS = 40;
@@ -201,8 +201,17 @@ export class CallController {
       this._attachMeter("remote", remoteStream);
     };
 
+    let endOfCandidatesSent = false;
     pc.onicecandidate = (event) => {
-      if (token !== this._token || !event.candidate?.candidate) return;
+      if (token !== this._token) return;
+      if (event.candidate === null) {
+        if (endOfCandidatesSent) return;
+        endOfCandidatesSent = true;
+        this._pendingCandidates.push({ candidate: "", sdp_mid: "", sdp_mline_index: 0 });
+        if (this._pcId) this._scheduleIceFlush(token);
+        return;
+      }
+      if (!event.candidate.candidate) return;
       this._pendingCandidates.push({
         candidate: event.candidate.candidate,
         sdp_mid: event.candidate.sdpMid ?? "",
@@ -258,7 +267,10 @@ export class CallController {
         session: this._target.session,
         host: this._target.host,
       });
-      if (token !== this._token) return;
+      if (token !== this._token) {
+        if (answer?.pc_id) deleteOffer(answer.pc_id);
+        return;
+      }
       if (!answer?.sdp || !answer?.type) throw new Error("Server returned an invalid WebRTC answer.");
 
       this._pcId = answer.pc_id || null;
@@ -285,7 +297,7 @@ export class CallController {
     this._clearTimers();
     this._stopMeter();
 
-    const { _dc: dc, _pc: pc, _localStream: localStream, _audioCtx: audioCtx } = this;
+    const { _dc: dc, _pc: pc, _pcId: pcId, _localStream: localStream, _audioCtx: audioCtx } = this;
     this._dc = this._pc = this._pcId = this._localStream = this._audioCtx = null;
     this._pendingCandidates = [];
 
@@ -311,6 +323,7 @@ export class CallController {
       try { dc.send(JSON.stringify({ type: "hangup" })); } catch {}
       setTimeout(closeTransport, 80);
     } else {
+      if (notifyPeer && pcId) deleteOffer(pcId);
       closeTransport();
     }
 

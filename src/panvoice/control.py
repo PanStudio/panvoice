@@ -271,7 +271,12 @@ def cmd_install(args: argparse.Namespace) -> int:
         return fail(f"Refusing to overwrite existing {_UNIT}; pass --force to replace it.")
 
     exe = os.path.abspath(sys.argv[0])
-    sys_cmds = ((["systemctl", "--user", "daemon-reload"], "systemctl --user daemon-reload"), (["systemctl", "--user", "enable", "--now", _UNIT], f"systemctl --user enable --now {_UNIT}"))
+    # `restart` starts an inactive unit and reloads an already-running one after `--force` or an upgrade.
+    sys_cmds = (
+        (["systemctl", "--user", "daemon-reload"], "systemctl --user daemon-reload"),
+        (["systemctl", "--user", "enable", _UNIT], f"systemctl --user enable {_UNIT}"),
+        (["systemctl", "--user", "restart", _UNIT], f"systemctl --user restart {_UNIT}"),
+    )
     serve_cmd = [ts_bin or "tailscale", "serve", "--bg", f"http://127.0.0.1:{args.port}"]
     if dry_run:
         if json_mode:
