@@ -24,11 +24,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from panvoice import __version__
 from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec
+from panvoice.pancode import (
+    SessionConflictError,
+    list_project_sessions as list_pancode_project_sessions,
+    resolve_pancode_bin,
+    start_session as start_pancode_session,
+)
 from panvoice.push import default_state_dir
 from panvoice.line import (
     SPEAK_INSTRUCTION,
@@ -116,6 +122,8 @@ def resolve_adapter_command(agent: str) -> list[str]:
     spec = ADAPTERS.get(agent)
     if spec is None:
         if (known := AGENTS_BY_ID.get(agent)) is not None:
+            if known.mode == "host":
+                raise LineError(f"{known.name} sessions use the {known.name} host CLI, not ACP")
             raise LineError(f"{known.name} sessions are joined via attach, not started over ACP")
         raise LineError(f"unknown ACP adapter {agent!r}")
     if override := os.environ.get(spec.env_override, "").strip():
@@ -145,10 +153,10 @@ def list_installed_adapters() -> list[dict[str, Any]]:
 
 
 def list_agents() -> list[dict[str, Any]]:
-    """Advertise attach-only agents first (even without live sessions), followed by installed ACP adapters."""
+    """Advertise PanCode (host-managed start + live watch) first, followed by installed ACP adapters."""
     items: list[dict[str, Any]] = []
     for spec in AGENTS:
-        if spec.mode != "attach":
+        if spec.mode not in ("host", "attach"):
             continue
         exe = os.environ.get(spec.env_override, "").strip() or shutil.which(spec.command[0], path=_search_path())
         items.append(
@@ -156,7 +164,7 @@ def list_agents() -> list[dict[str, Any]]:
                 "id": spec.id,
                 "name": spec.name,
                 "call_name": spec.call_name,
-                "mode": "join",
+                "mode": "host" if spec.mode == "host" else "join",
                 "installed": bool(exe),
                 "command": exe or spec.command[0],
                 "guidance": spec.guidance,
@@ -908,6 +916,7 @@ class StartSessionRequest(BaseModel):
     agent: str
     cwd: str
     resume: str | None = None
+    request_id: str | None = None
 
 
 def _resolve_cwd_http(cwd: str) -> str:
@@ -925,7 +934,12 @@ router = APIRouter(prefix="/api/agents", tags=["agents"])
 @router.get("")
 async def get_adapters() -> dict[str, Any]:
     catalog = [
-        {"id": spec.id, "name": spec.name, "call_name": spec.call_name, "mode": "join" if spec.mode == "attach" else "start"}
+        {
+            "id": spec.id,
+            "name": spec.name,
+            "call_name": spec.call_name,
+            "mode": "host" if spec.mode == "host" else ("join" if spec.mode == "attach" else "start"),
+        }
         for spec in AGENTS
     ]
     return {"adapters": list_agents(), "catalog": catalog}
@@ -940,6 +954,8 @@ async def get_projects(limit: int = Query(default=_MAX_PROJECTS, ge=1, le=100)) 
 async def get_history(agent: str = Query(...), cwd: str = Query(...)) -> dict[str, Any]:
     resolved = _resolve_cwd_http(cwd)
     try:
+        if agent == "pancode":
+            return await list_pancode_project_sessions(resolved, pancode=resolve_pancode_bin())
         return await list_resumable_sessions(agent, resolved)
     except LineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -948,10 +964,28 @@ async def get_history(agent: str = Query(...), cwd: str = Query(...)) -> dict[st
 
 
 @router.post("/sessions")
-async def post_start_session(body: StartSessionRequest) -> dict[str, Any]:
+async def post_start_session(body: StartSessionRequest, request: Request) -> dict[str, Any]:
     resolved = _resolve_cwd_http(body.cwd)
+    request_id = (body.request_id or request.headers.get("idempotency-key") or "").strip() or None
     try:
+        if body.agent == "pancode":
+            started = await start_pancode_session(
+                resolved,
+                resume=body.resume,
+                request_id=request_id,
+                pancode=resolve_pancode_bin(),
+            )
+            return {
+                "session_id": started["id"],
+                "host": None,
+                "agent": "pancode",
+                "cwd": started.get("cwd", resolved),
+                "attach_available": bool(started.get("attachAvailable", False)),
+                "deduplicated": bool(started.get("deduplicated", False)),
+            }
         target = await start_session(body.agent, resolved, resume=body.resume)
+    except SessionConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except LineError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except OSError as exc:

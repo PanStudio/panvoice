@@ -12,7 +12,9 @@ src/cli/session-attach.ts (stdio relay), src/interactive/attach-host.ts.
 import asyncio
 import json
 import logging
+import os
 import shlex
+import shutil
 from collections.abc import AsyncIterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -48,6 +50,34 @@ logger = logging.getLogger(__name__)
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
+_LOCAL_BIN = str(Path.home() / ".local" / "bin")
+
+
+class SessionConflictError(LineError):
+    """Raised when a host session request conflicts with a live session owner."""
+
+
+def resolve_pancode_bin() -> str:
+    if override := os.environ.get("PANVOICE_PANCODE", "").strip():
+        return override
+    parts = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if _LOCAL_BIN not in parts:
+        parts.insert(0, _LOCAL_BIN)
+    return shutil.which("pancode", path=os.pathsep.join(parts)) or "pancode"
+
+
+def _cli_error_info(out: bytes, err: bytes, code: int | None) -> tuple[str | None, str]:
+    try:
+        parsed = json.loads(out)
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+            error = parsed["error"]
+            slug = error.get("code") if isinstance(error.get("code"), str) else None
+            msg = error.get("message") if isinstance(error.get("message"), str) else ""
+            if msg:
+                return slug, msg
+    except ValueError:
+        pass
+    return None, err.decode().strip() or f"pancode exited {code}"
 
 
 def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> list[str]:
@@ -85,6 +115,87 @@ async def list_sessions(host: str | None = None, pancode: str = "pancode") -> li
             session["attachAvailable"] = sock.is_socket()
         live.append(session)
     return live
+
+
+async def _run_pancode_json(
+    host: str | None,
+    args: Sequence[str],
+    pancode: str,
+    label: str,
+) -> dict[str, Any]:
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *command(host, args, pancode),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise LineError("PanCode CLI is not installed") from exc
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        slug, message = _cli_error_info(out, err, proc.returncode)
+        if slug == "session_live":
+            raise SessionConflictError(message)
+        raise LineError(message)
+    try:
+        data = json.loads(out)
+    except ValueError as exc:
+        raise LineError(f"PanCode returned invalid JSON for {label}") from exc
+    if not isinstance(data, dict):
+        raise LineError(f"PanCode returned unexpected payload for {label}")
+    return data
+
+
+async def list_project_sessions(
+    cwd: str,
+    host: str | None = None,
+    pancode: str = "pancode",
+) -> dict[str, Any]:
+    """Deduplicated live and saved PanCode sessions for one folder via the host CLI contract."""
+    data = await _run_pancode_json(host, ["session", "list", "--cwd", cwd, "--include-saved", "--json"], pancode, "session list")
+    raw_sessions = data.get("sessions") if isinstance(data.get("sessions"), list) else []
+    sessions: list[dict[str, Any]] = []
+    for item in raw_sessions:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        is_live = bool(item.get("live", False))
+        sessions.append(
+            {
+                "session_id": str(item["id"]),
+                "title": str(item.get("name") or item.get("firstMessagePreview") or item["id"]),
+                "updated_at": item.get("lastActivityAt") or item.get("updatedAt") or item.get("startedAt"),
+                "cwd": str(item.get("cwd") or cwd),
+                "live": is_live,
+                "state": str(item.get("state") or ("live" if is_live else "saved")),
+                "attach_available": bool(item.get("attachAvailable", False)),
+                "resumable": not is_live,
+            }
+        )
+    return {"sessions": sessions, "supported": True}
+
+
+async def start_session(
+    cwd: str,
+    resume: str | None = None,
+    request_id: str | None = None,
+    host: str | None = None,
+    pancode: str = "pancode",
+) -> dict[str, Any]:
+    """Start or resume a host-owned PanCode session through the narrow fixed CLI contract."""
+    args = ["session", "start", "--cwd", cwd]
+    if resume:
+        args.extend(["--resume", resume])
+    if request_id:
+        args.extend(["--request-id", request_id])
+    args.append("--json")
+    data = await _run_pancode_json(host, args, pancode, "session start")
+    if data.get("ok") is not True or not isinstance(data.get("session"), dict):
+        raise LineError("PanCode did not return a verified live session")
+    session = data["session"]
+    session_id = session.get("id")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise LineError("PanCode returned an empty session id")
+    return {**session, "deduplicated": bool(data.get("deduplicated", False))}
 
 
 def _manifest_from_wire(raw: dict[str, Any]) -> Manifest:

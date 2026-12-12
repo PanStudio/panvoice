@@ -56,6 +56,15 @@ export function renderStartSession(container, options) {
   let choiceSeq = 0;
   let adapters = [];
   let projectsLoaded = false;
+  let pendingRequestId = "";
+
+  const makeRequestId = () =>
+    typeof crypto?.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `pv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  const resetRequestId = () => {
+    pendingRequestId = "";
+  };
 
   container.innerHTML = `
     <form class="card" data-acp-start-form>
@@ -92,9 +101,11 @@ export function renderStartSession(container, options) {
   const submitBtn = q("[data-acp-submit]");
 
   const selectedAdapter = () => adapters.find((a) => a.id === agentSelect.value) || null;
+  const canStart = (adapter) =>
+    Boolean(adapter && (adapter.mode === "start" || (adapter.mode === "host" && adapter.installed !== false)));
   const syncSubmit = () => {
     const adapter = selectedAdapter();
-    submitBtn.disabled = !adapter || adapter.mode !== "start" || !projectSelect.value;
+    submitBtn.disabled = !canStart(adapter) || !projectSelect.value;
   };
 
   async function loadHistory(seq) {
@@ -102,32 +113,46 @@ export function renderStartSession(container, options) {
     const cwd = projectSelect.value;
     resumeSelect.innerHTML = `<option value="">New session</option>`;
     resumeSelect.disabled = true;
-    if (!adapter || adapter.mode !== "start" || !cwd) return setBanner(statusEl, "");
+    if (!canStart(adapter) || !cwd) return setBanner(statusEl, "");
 
-    setBanner(statusEl, "Checking resumable history…");
+    setBanner(statusEl, "Checking session history…");
     try {
       const data = await requestJson(`/api/agents/history?${new URLSearchParams({ agent: adapter.id, cwd })}`);
-      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
+      if (destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return;
       const sessions = Array.isArray(data?.sessions) ? data.sessions : [];
       resumeSelect.innerHTML = `<option value="">New session</option>`;
+      let resumableCount = 0;
+      let liveCount = 0;
       for (const item of sessions) {
         const opt = document.createElement("option");
         const when = formatUpdated(item.updated_at);
+        const isLive = Boolean(item.live) || item.resumable === false;
+        const label = item.title || item.session_id;
         opt.value = item.session_id;
-        opt.textContent = when ? `${item.title || item.session_id} (${when})` : item.title || item.session_id;
+        if (isLive) {
+          liveCount += 1;
+          opt.disabled = true;
+          opt.textContent = when ? `${label} (live — watch above, ${when})` : `${label} (live — watch above)`;
+        } else {
+          resumableCount += 1;
+          opt.textContent = when ? `${label} (${when})` : label;
+        }
         resumeSelect.appendChild(opt);
       }
-      resumeSelect.disabled = sessions.length === 0;
+      resumeSelect.disabled = resumableCount === 0;
+      const summaryParts = [];
+      if (liveCount > 0) summaryParts.push(`${liveCount} live session${liveCount === 1 ? "" : "s"}`);
+      if (resumableCount > 0) summaryParts.push(`${resumableCount} resumable`);
       setBanner(
         statusEl,
-        sessions.length > 0
-          ? `${sessions.length} resumable session${sessions.length === 1 ? "" : "s"} found.`
+        summaryParts.length > 0
+          ? `${summaryParts.join(", ")} in this project.`
           : data?.supported
             ? "No prior sessions in this project."
             : "This adapter starts fresh sessions only."
       );
     } catch (err) {
-      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
+      if (destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return;
       setBanner(statusEl, "");
       setBanner(errorEl, `Could not load session history: ${err.message}`);
     }
@@ -139,7 +164,7 @@ export function renderStartSession(container, options) {
     setBanner(statusEl, "Loading projects…");
     try {
       const projectsData = await requestJson("/api/agents/projects");
-      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return false;
+      if (destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return false;
       fillSelect(projectSelect, projectsData?.projects || [], "No git repositories found", (p) => ({
         value: p.path,
         text: `${p.name} (${p.path})`,
@@ -148,7 +173,7 @@ export function renderStartSession(container, options) {
       setBanner(statusEl, "");
       return true;
     } catch (err) {
-      if (destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return false;
+      if (destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return false;
       setBanner(statusEl, "");
       setBanner(errorEl, err.message || "Failed to load projects.");
       return false;
@@ -157,6 +182,7 @@ export function renderStartSession(container, options) {
 
   async function syncAgentMode(seq) {
     const adapter = selectedAdapter();
+    resetRequestId();
     setBanner(errorEl, "");
     if (!adapter) {
       joinPanel.hidden = projectBar.hidden = resumeBar.hidden = submitBtn.hidden = true;
@@ -164,7 +190,7 @@ export function renderStartSession(container, options) {
       syncSubmit();
       return;
     }
-    if (adapter.mode === "join") {
+    if (!canStart(adapter)) {
       const missingNote = adapter.installed === false ? ` (${adapter.command} not found on PATH.)` : "";
       joinGuidance.textContent = `${adapter.guidance || "Run /attach pair in a terminal, then watch or call it from Live sessions."}${missingNote}`;
       joinPanel.hidden = false;
@@ -173,10 +199,15 @@ export function renderStartSession(container, options) {
       syncSubmit();
       return;
     }
-    joinPanel.hidden = true;
+    if (adapter.mode === "host") {
+      joinGuidance.textContent = adapter.guidance || "Start a new session below, or watch an existing live session above.";
+      joinPanel.hidden = false;
+    } else {
+      joinPanel.hidden = true;
+    }
     projectBar.hidden = resumeBar.hidden = submitBtn.hidden = false;
     const ok = await ensureProjects(seq);
-    if (!ok || destroyed || seq !== choiceSeq || selectedAdapter()?.mode !== "start") return;
+    if (!ok || destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return;
     syncSubmit();
     if (projectSelect.value) await loadHistory(seq);
   }
@@ -211,23 +242,32 @@ export function renderStartSession(container, options) {
   agentSelect.addEventListener("change", () => syncAgentMode(++choiceSeq));
   projectSelect.addEventListener("change", () => {
     const seq = ++choiceSeq;
+    resetRequestId();
     setBanner(errorEl, "");
     syncSubmit();
     loadHistory(seq);
   });
+  resumeSelect.addEventListener("change", resetRequestId);
   refreshBtn.addEventListener("click", loadChoices);
   showLiveBtn.addEventListener("click", () => onShowLive?.());
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const adapter = selectedAdapter();
-    if (!adapter || adapter.mode !== "start" || !projectSelect.value) return;
+    if (!canStart(adapter) || !projectSelect.value) return;
     setBanner(errorEl, "");
     submitBtn.disabled = true;
     submitBtn.textContent = "Starting…";
+    if (!pendingRequestId) pendingRequestId = makeRequestId();
     try {
-      const body = { agent: adapter.id, cwd: projectSelect.value, ...(resumeSelect.value && { resume: resumeSelect.value }) };
+      const body = {
+        agent: adapter.id,
+        cwd: projectSelect.value,
+        ...(resumeSelect.value && { resume: resumeSelect.value }),
+        ...(adapter.mode === "host" && { request_id: pendingRequestId }),
+      };
       const target = await requestJson("/api/agents/sessions", { method: "POST", body });
+      resetRequestId();
       if (!destroyed) notifyStart?.(target);
     } catch (err) {
       if (!destroyed) setBanner(errorEl, err.message || "Failed to start session.");
