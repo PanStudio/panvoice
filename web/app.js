@@ -1194,7 +1194,7 @@ function ensureStartSession() {
     },
     async onStart(target) {
       await refreshSessions();
-      if (target?.attach_available === false) {
+      if (target?.agent === "pancode") {
         showToast(`Started PanCode session ${String(target.session_id || "").slice(0, 8)} — open in Live sessions`);
         dom.sessionsList.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
         return;
