@@ -82,7 +82,7 @@ and a **Go to live sessions** button without loading ACP projects or history.
   advertised `Manifest`. Where PanCode's manifest includes them (for example
   PanCode 0.9.9+ under `/attach pair`), a call can stream Panos's reply
   (`talk`) and use `page` / `page.ack`, `ask`, `brief`, `interrupt`, `decide`,
-  and `reply`. When first words take longer than 0.4 s, the call plays a short
+  and `reply`. When first words are not immediate, the call plays a short
   ack ("Let me check.", "On it.", etc.). Sessions whose manifest lacks `talk`
   (including attach v1) fall back to `say` when granted.
 - **Reply**: the same line as text in the phone app or from a terminal with
@@ -231,7 +231,7 @@ failures omit raw subprocess stderr).
 {
   "v": 1,
   "ok": true,
-  "version": "0.1.2",
+  "version": "0.1.3",
   "error": null,
   "installed": true,
   "daemon": "active",
