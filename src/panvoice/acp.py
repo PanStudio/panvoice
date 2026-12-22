@@ -29,6 +29,7 @@ from pydantic import BaseModel
 
 from panvoice import __version__
 from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec
+from panvoice.commands import routine
 from panvoice.pancode import (
     SessionConflictError,
     list_project_sessions as list_pancode_project_sessions,
@@ -73,8 +74,9 @@ TOOL_KIND_TO_ACTION_CLASS: dict[str, str] = {
     "other": "unknown",
 }
 
-# ACP calls every shell command "execute", whatever it does. These patterns, the ones PanCode itself uses
-# (pancode src/domains/safety/action-classifier.ts:83), lift a command into a class that waits for a tap.
+# ACP calls every shell command "execute", whatever it does. Only a command commands.py recognises keeps that class,
+# which a spoken yes may approve; the rest wait for a tap. These patterns, the ones PanCode itself uses
+# (pancode src/domains/safety/action-classifier.ts:83), only give the card a more exact class than "unknown".
 COMMAND_CLASSES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("git_destructive", re.compile(r"\bgit\s+(push\s+(--force(?![\w-])|-f\b)|reset\s+--hard\b|clean\b|checkout\s+--\s+\.|branch\s+-D\b)", re.I)),
     ("destructive", re.compile(r"\brm\s", re.I)),
@@ -104,8 +106,12 @@ REQUIRED_MODES: dict[str, str] = {spec.id: spec.required_mode for spec in ACP_AG
 def map_action_class(kind: str | None, command: str = "", paths: Sequence[str] = (), cwd: str = "") -> str:
     action_class = TOOL_KIND_TO_ACTION_CLASS.get(kind.strip().lower(), "unknown") if kind else "unknown"
     if action_class == "execute":
-        return next((cls for cls, pattern in COMMAND_CLASSES if pattern.search(command)), action_class)
+        if routine(command, cwd):
+            return action_class
+        return next((cls for cls, pattern in COMMAND_CLASSES if pattern.search(command)), "unknown")
     # PanCode's write-path-outside-cwd: an edit that leaves the project waits for a tap.
+    if action_class == "write" and not paths:
+        return "unknown"  # an edit that does not say where
     if action_class == "write" and any(not Path(cwd, p).resolve().is_relative_to(cwd) for p in paths):
         return "system_modify"
     return action_class
@@ -256,8 +262,15 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
     locs = tc.get("locations") if isinstance(tc.get("locations"), list) else ()
     paths = [loc["path"] for loc in locs if isinstance(loc, Mapping) and isinstance(loc.get("path"), str) and loc["path"]]
     description = raw["description"].strip() if isinstance(raw.get("description"), str) else ""
+    # A command that runs in a folder outside the project is not one its relative paths can vouch for.
+    where = raw.get("cwd")
+    known = where is None or (isinstance(where, str) and Path(cwd, where).resolve().is_relative_to(Path(cwd).resolve()))
+    action_class = map_action_class(kind, command if known else "", paths, cwd)
+    # A card a yes can approve says what PanVoice recognised, because the description is the agent's own claim.
+    if action_class == "execute":
+        description = routine(command, cwd) or description
     described = [f"{description.rstrip('.')}."] if description else []  # a sentence, so speech does not run it into the next
-    return Approval(request_id, tool, map_action_class(kind, command, paths, cwd), reason, (*described, *paths[:3]))
+    return Approval(request_id, tool, action_class, reason, (*described, *paths[:3]))
 
 
 def _pick_permission_option(options: Sequence[Mapping[str, Any]], allow: bool) -> str | None:

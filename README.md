@@ -126,11 +126,17 @@ A spoken yes answers only routine approvals: `read`, `write`, `execute`, and
 `dispatch`. Destructive, system-changing, and unclassified actions always wait
 for a tap on the screen. The call checks the action's class, never the words.
 
-PanCode classifies its own actions. For Claude Code and Codex, PanVoice holds
-for a tap any edit outside the project and any shell command matching its
-destructive/system-modifying patterns (`rm`, `git reset --hard`, `git push
---force`, `sudo`, package installs, and similar). That list is a floor, not
-PanCode's full classifier, so check the card before approving a command.
+A yes or no counts only for a card the call has read to its end. If you speak
+over the card, or a new one opens while you answer, PanVoice reads the open card
+out again and takes your next answer.
+
+PanCode classifies its own actions. Claude Code and Codex do not, so PanVoice
+lets a yes approve only shell commands it recognises in full: running tests,
+linters, type checks and builds, looking at git, and reading or searching files
+in the project. The list is `src/panvoice/commands.py`. Pipes, chained commands,
+substitution, redirection, unlisted flags and everything else wait for a tap, as
+does an edit outside the project or one with no path. The spoken card says what
+PanVoice recognised, not the agent's own description.
 
 ## Phone Settings and battery behavior
 
@@ -273,6 +279,7 @@ also falls back to it when an in-process engine cannot start.
 - `src/panvoice/line.py` — `Line` protocol, `Manifest`, events, and `LineError`
 - `src/panvoice/pancode.py` — PanCode attach v1/v2 `Line` implementation
 - `src/panvoice/acp.py` — ACP `Line`, subprocess manager, permissions, `/api/agents` router
+- `src/panvoice/commands.py` — the shell commands a spoken yes may approve
 - `src/panvoice/server.py`, `push.py` — FastAPI daemon, `WatchHub`, WebRTC offers, per-device Web Push
 - `src/panvoice/cli.py`, `control.py` — CLI entry point and `status`/`install`/`restart`/`logs` control surface
 - `src/panvoice/voice/` — Pipecat call pipeline, `LineBridge`, STT/TTS, turn-taking

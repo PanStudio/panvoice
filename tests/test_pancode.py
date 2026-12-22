@@ -10,6 +10,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     TTSSpeakFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
 
@@ -33,7 +34,7 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine
-from panvoice.voice.bridge import LineBridge, match_option, spoken_gist, yes_or_no
+from panvoice.voice.bridge import CardPlayed, LineBridge, match_option, spoken_gist, yes_or_no
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -127,7 +128,7 @@ async def _call(line: AttachLine, *turns: str | Frame | dict, pages: tuple[tuple
             turn = LLMContextUserTurnFrame(text=turn, timestamp="")
         frames += [turn, SleepFrame(0.4)] if isinstance(turn, Frame) else [SleepFrame(0.4)]
     try:
-        down, _ = await run_test(bridge, frames_to_send=frames)
+        down, _ = await run_test(Pipeline([bridge, CardPlayed()]), frames_to_send=frames)
     finally:
         await line.close()
     if screens is not None:
