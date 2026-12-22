@@ -6,12 +6,21 @@ expand, chain, pipe or redirect is refused before the words are read, quoted or 
 not judged harmful; it waits for a tap.
 """
 
+import os
 import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
 _SHELL_SYNTAX = re.compile(r"[^\x20-\x7e]|[;&|<>$`(){}\[\]*?!#\\]")
+
+
+# Names of files and folders likely to hold secrets, and .git, whose hooks and config run commands. One part of a path each.
+_SENSITIVE = re.compile(
+    r"\.env.*|\.(?:git|ssh|aws|azure|gnupg|kube|docker|netrc|npmrc|pypirc|pgpass|htpasswd|git-credentials)|_netrc|id_(?:rsa|dsa|ecdsa|ed25519).*"
+    r"|.*\.(?:pem|key|p12|pfx|jks|keystore|kdbx|ppk|gpg)|(?:.*[._-])?(?:secret|credential|password|passwd|token|api[._-]?key)s?(?:[._-].*)?",
+    re.I,
+)
 
 
 @dataclass(frozen=True)
@@ -45,16 +54,29 @@ _FORMS = (
     _Form(("head",), "Read a file.", r"-n|-n?\d+", True),
     _Form(("tail",), "Read a file.", r"-n|-n?\d+", True),
     _Form(("wc",), "Count the lines in a file.", r"-[lwc]+", True),
-    _Form(("grep",), "Search the files.", r"-[rRnilwcvEFHhos]+|-[ABCm]\d+|--include=[\w.]+|--exclude-dir=[\w.]+", True),
+    # Not -r: it would read .env and follow links out of the project. rg skips hidden and ignored files.
+    _Form(("grep",), "Search the files.", r"-[nilwcvEFHhos]+|-[ABCm]\d+", True),
     _Form(("rg",), "Search the files.", r"-[nilwcvFSsHho]+|-[ABCm]\d+|-t|--files", True),
     _Form(("pwd",), "Show the current folder."),
 )
 _PYTHON_MODULES = frozenset({"pytest", "ruff", "mypy"})
 
 
-def _inside(word: str, cwd: str) -> bool:
-    """Whether a word, read as a path, stays in the project. A pattern or a revision reads as a harmless relative path."""
-    return not word.startswith(("-", "~")) and ".." not in word.split("/") and Path(cwd, word).resolve().is_relative_to(Path(cwd).resolve())
+def sensitive(text: str) -> bool:
+    """Whether any path in the text, or a revision's path such as HEAD:.env, names a file a yes must not open or change."""
+    return any(_SENSITIVE.fullmatch(part) for part in re.split(r"[/:\s]+", text))
+
+
+def ordinary_path(word: str, cwd: str) -> bool:
+    """Whether a word, read as a path, stays in the project and names no sensitive file, links followed.
+
+    A pattern or a revision reads as a harmless relative path.
+    """
+    if word.startswith(("-", "~")) or ".." in word.split("/"):
+        return False
+    root = Path(cwd).resolve()
+    real = Path(cwd, word).resolve()
+    return real.is_relative_to(root) and not sensitive(os.path.relpath(Path(cwd, word), cwd)) and not sensitive(str(real.relative_to(root)))
 
 
 def routine(command: str, cwd: str) -> str | None:
@@ -73,6 +95,6 @@ def routine(command: str, cwd: str) -> str | None:
         if tuple(words[: len(form.words)]) != form.words:
             continue
         rest = words[len(form.words) :]
-        if all(re.fullmatch(form.flags, w) or (form.paths and _inside(w, cwd)) for w in rest):
+        if all(re.fullmatch(form.flags, w) or (form.paths and ordinary_path(w, cwd)) for w in rest):
             return form.spoken
     return None

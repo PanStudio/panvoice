@@ -17,8 +17,8 @@ from typing import Any, Protocol
 # What a line can accept. A manifest lists the subset this session admits now.
 COMMANDS = frozenset({"say", "talk", "ask", "brief", "interrupt", "decide", "reply", "page.ack"})
 
-# PanCode's action classes (pancode src/domains/safety/action-classifier.ts:47). A spoken
-# yes answers these; every other class, unknown included, waits for a tap on a screen.
+# PanCode's action classes (pancode src/domains/safety/action-classifier.ts:47). A spoken yes may answer these,
+# unless the line says a card needs a tap; every other class, unknown included, always waits for one.
 VOICE_APPROVABLE = frozenset({"read", "write", "execute", "dispatch"})
 
 # asyncio's default of 64 KiB per line is less than a long transcript replay or a file an agent writes.
@@ -52,10 +52,11 @@ class Approval:
     action_class: str  # PanCode's vocabulary; other lines map onto it
     reason: str
     consequence: tuple[str, ...] = ()
+    needs_tap: bool = False  # the line cannot tell what a yes would allow, whatever the class says
 
 
 def voice_approvable(approval: Approval) -> bool:
-    return approval.action_class in VOICE_APPROVABLE
+    return approval.action_class in VOICE_APPROVABLE and not approval.needs_tap
 
 
 @dataclass(frozen=True)

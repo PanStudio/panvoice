@@ -122,21 +122,30 @@ history.
 
 ## Approvals
 
-A spoken yes answers only routine approvals: `read`, `write`, `execute`, and
-`dispatch`. Destructive, system-changing, and unclassified actions always wait
-for a tap on the screen. The call checks the action's class, never the words.
+A spoken yes answers only routine approvals. Destructive, system-changing, and
+unclassified actions always wait for a tap on the screen, and so does anything
+PanVoice cannot check. It looks at the action, never the words.
 
-A yes or no counts only for a card the call has read to its end. If you speak
-over the card, or a new one opens while you answer, PanVoice reads the open card
-out again and takes your next answer.
+A yes or no counts only when a card is the last thing the call said and you
+heard it to the end. If you speak over the card, or anything else is said after
+it, PanVoice reads the card out again and takes your next answer. It then says
+what it approved or denied.
 
-PanCode classifies its own actions. Claude Code and Codex do not, so PanVoice
-lets a yes approve only shell commands it recognises in full: running tests,
-linters, type checks and builds, looking at git, and reading or searching files
-in the project. The list is `src/panvoice/commands.py`. Pipes, chained commands,
-substitution, redirection, unlisted flags and everything else wait for a tap, as
-does an edit outside the project or one with no path. The spoken card says what
-PanVoice recognised, not the agent's own description.
+**Claude Code and Codex.** A yes can approve:
+
+- shell commands PanVoice recognises in full: running tests, linters, type
+  checks and builds, looking at git, and reading or searching project files. The
+  list is `src/panvoice/commands.py`. Pipes, chained commands, substitution,
+  redirection, unlisted flags and everything else need a tap.
+- reading or editing a named file in the project.
+
+Files outside the project, web requests, the agent's own search tool, `.git`,
+and files likely to hold secrets, such as `.env` or a private key, need a tap.
+PanVoice judges those files by name, so a secret in an ordinary file is not
+noticed.
+
+**PanCode.** A yes can approve an edit to a project file or a dispatch. Shell
+commands need a tap, because PanCode sends only a shortened preview of them.
 
 ## Phone Settings and battery behavior
 

@@ -99,7 +99,7 @@ def main() -> int:
                 out({"type": "talk.delta", "id": tid, "text": "Let me check."})
             else:
                 if text == "card":
-                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "bash", "actionClass": "execute", "reason": "run the tests", "consequence": []}})
+                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "dispatch", "actionClass": "dispatch", "target": "coder", "reason": "run the tests", "consequence": []}})
                 clauses = ["All quiet.", "Tests pass."]
                 for clause in clauses:
                     out({"type": "talk.delta", "id": tid, "text": clause})
@@ -115,7 +115,7 @@ def main() -> int:
             else:
                 out({"type": "ok", "command": "say", "detail": "turn"})
                 if cmd["text"] == "card":
-                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "bash", "actionClass": "execute", "reason": "run the tests", "consequence": []}})
+                    out({"type": "approval.open", "request": {"requestId": "r2", "tool": "dispatch", "actionClass": "dispatch", "target": "coder", "reason": "run the tests", "consequence": []}})
                 elif cmd["text"] == "run tests":
                     out({"type": "block", "block": {"kind": "response", "text": "All 8 tests passed.", "reasoning": False, "model": "m"}})
                     out({"type": "status", "status": {"phase": "idle"}})

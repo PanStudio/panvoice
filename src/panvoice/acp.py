@@ -29,7 +29,7 @@ from pydantic import BaseModel
 
 from panvoice import __version__
 from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec
-from panvoice.commands import routine
+from panvoice.commands import ordinary_path, routine
 from panvoice.pancode import (
     SessionConflictError,
     list_project_sessions as list_pancode_project_sessions,
@@ -63,8 +63,8 @@ ACP_COMMANDS = frozenset({"say", "brief", "interrupt", "decide"})
 # Maps ACP toolCall.kind onto PanCode's action classes; unknown always requires a screen tap.
 TOOL_KIND_TO_ACTION_CLASS: dict[str, str] = {
     "read": "read",
-    "search": "read",
-    "fetch": "read",
+    "search": "unknown",  # agents' search tools read hidden files, .env included
+    "fetch": "unknown",  # a request can carry data out
     "edit": "write",
     "move": "write",
     "execute": "execute",
@@ -110,10 +110,11 @@ def map_action_class(kind: str | None, command: str = "", paths: Sequence[str] =
             return action_class
         return next((cls for cls, pattern in COMMAND_CLASSES if pattern.search(command)), "unknown")
     # PanCode's write-path-outside-cwd: an edit that leaves the project waits for a tap.
-    if action_class == "write" and not paths:
-        return "unknown"  # an edit that does not say where
-    if action_class == "write" and any(not Path(cwd, p).resolve().is_relative_to(cwd) for p in paths):
+    if action_class == "write" and any(not Path(cwd, p).resolve().is_relative_to(Path(cwd).resolve()) for p in paths):
         return "system_modify"
+    # So does a read or an edit that does not say where, a read outside the project, and a file likely to hold secrets.
+    if action_class in ("read", "write") and not (paths and all(ordinary_path(p, cwd) for p in paths)):
+        return "unknown"
     return action_class
 
 
@@ -260,7 +261,8 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
     tool = str(tc.get("name") or ("command" if command else kind) or "tool")
     reason = command or str(tc.get("title") or f"{tool} permission requested")
     locs = tc.get("locations") if isinstance(tc.get("locations"), list) else ()
-    paths = [loc["path"] for loc in locs if isinstance(loc, Mapping) and isinstance(loc.get("path"), str) and loc["path"]]
+    named = [loc.get("path") for loc in locs if isinstance(loc, Mapping)] + [raw.get(k) for k in ("file_path", "filePath", "notebook_path", "path")]
+    paths = list(dict.fromkeys(p for p in named if isinstance(p, str) and p))
     description = raw["description"].strip() if isinstance(raw.get("description"), str) else ""
     # A command that runs in a folder outside the project is not one its relative paths can vouch for.
     where = raw.get("cwd")

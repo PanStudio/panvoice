@@ -150,11 +150,21 @@ def spoken_gist(text: str) -> str:
     return "Done. The details are on your screen."
 
 
+def _speakable(text: str) -> bool:
+    return len(text) > 1 and not (_SHELL_RE.search(text) or _CODEISH_RE.search(text))
+
+
+def format_verdict_speech(approval: Approval, allow: bool) -> str:
+    """Say what was decided, so a yes that reached the wrong card is heard at once."""
+    about = next((s for s in approval.consequence if _speakable(s)), "").strip().rstrip(".")
+    return f"{'Approved' if allow else 'Denied'}: {f'{about[:1].lower()}{about[1:]}' if about else f'the {approval.tool} request'}."
+
+
 def format_approval_speech(approval: Approval) -> str:
     # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
     reason = approval.reason.strip().rstrip(".")
     lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
-    spoken = [s for s in lines if len(s) > 1 and s[:-1] != approval.tool and not (_SHELL_RE.search(s) or _CODEISH_RE.search(s))]
+    spoken = [s for s in lines if s[:-1] != approval.tool and _speakable(s)]
     ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
     return " ".join([f"Approval needed for {approval.tool}, {approval.action_class.replace('_', ' ')}.", *spoken, ask])
 
@@ -218,8 +228,10 @@ class LineBridge(FrameProcessor):
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
         self._user_speaking = False
         self._held: list[tuple[str, str]] = []  # event speech that waits for the user to finish, with its card's id
-        self._reading: set[str] = set()  # cards sent to speech and not known to have played out
-        self._read: dict[str, float] = {}  # when each card finished playing, latest last; closed cards stay
+        self._asking = ""  # the card that is the last thing this call said, or empty once anything else is said
+        self._asked_at: float | None = None  # when that card finished playing
+        self._utterance = 0  # counts what this call says
+        self._begun: set[str] = set()  # cards whose speech at least started, whatever was said since
         self._talking_since: float | None = None  # when the caller began the words now being recognised
         self._spoken = False
         self._routing = self._bot_speaking = False
@@ -251,20 +263,21 @@ class LineBridge(FrameProcessor):
     async def _speak(self, text: str, card_id: str = "") -> None:
         if text.strip():
             self._spoken = True
+            self._utterance += 1
+            self._asking, self._asked_at = card_id, None
             await self.push_frame(TTSSpeakFrame(text=text))
             if card_id:
-                self._reading.add(card_id)
-                await self.push_frame(CardPlayedFrame(card_id, self._card_played))
+                self._begun.add(card_id)
+                reading = self._utterance  # an earlier reading of the same card, still queued, must not count for this one
+                await self.push_frame(CardPlayedFrame(card_id, lambda played: self._card_played(played, reading)))
 
-    def _card_played(self, card_id: str) -> None:
-        if card_id in self._reading:
-            self._reading.discard(card_id)
-            self._read.pop(card_id, None)
-            self._read[card_id] = time.monotonic()
+    def _card_played(self, card_id: str, reading: int) -> None:
+        if reading == self._utterance and card_id in self._begun:
+            self._asked_at = time.monotonic()
 
     def _asked(self, since: float) -> str | None:
-        """The last card the caller had heard to its end when they began to answer, open or closed since."""
-        return next((card_id for card_id, at in reversed(self._read.items()) if at <= since), None)
+        """The card a yes or no answers: the last thing said, heard to its end when the caller began to speak."""
+        return self._asking if self._asking and self._asked_at is not None and self._asked_at <= since else None
 
     async def _read_again(self, card_id: str) -> None:
         card = self._approvals.get(card_id)
@@ -321,7 +334,8 @@ class LineBridge(FrameProcessor):
             if not self._user_speaking:
                 self._talking_since = time.monotonic() - frame.start_secs
         elif isinstance(frame, ErrorFrame):
-            self._reading.clear()  # speech may have failed, so what was being read is not known to be heard
+            if self._asked_at is None:
+                self._begun.discard(self._asking)  # speech may have failed, so this card is not known to be heard
         elif isinstance(frame, UserStartedSpeakingFrame):
             self._user_speaking = True
         elif isinstance(frame, UserStoppedSpeakingFrame):
@@ -361,10 +375,10 @@ class LineBridge(FrameProcessor):
         request_id, cmds = str(message.get("id")), self._manifest.commands
         try:
             if request_id in self._approvals and "decide" in cmds:
-                allow = message.get("allow") is True
+                allow, card = message.get("allow") is True, self._approvals[request_id]
                 await self._line.decide(request_id, allow)
                 self._approvals.pop(request_id, None)
-                await self._speak("Approved." if allow else "Denied.")
+                await self._speak(format_verdict_speech(card, allow))
             elif request_id in self._questions and "reply" in cmds and isinstance(option := message.get("option"), str):
                 await self._line.reply(request_id, (Answer(options=(option,)),))
                 self._questions.pop(request_id, None)
@@ -379,10 +393,11 @@ class LineBridge(FrameProcessor):
         if asked in self._approvals:
             if not by_voice(asked):
                 return await self._speak(_TAP)
+            card = self._approvals[asked]
             await self._line.decide(asked, allow)
             self._approvals.pop(asked, None)
-            return await self._speak("Approved." if allow else "Denied.")
-        # The caller has not heard an open card to its end, or was last asked something else.
+            return await self._speak(format_verdict_speech(card, allow))
+        # No open card was the last thing the caller heard in full, so the answer may be to something else.
         newest = next(reversed(self._approvals))
         await (self._read_again(newest) if by_voice(newest) else self._speak(_TAP))
 
@@ -410,11 +425,11 @@ class LineBridge(FrameProcessor):
                     return await self._verdict(verdict, asked)
                 # Without talk nothing could discuss the card, and a say would only queue behind it.
                 if verdict is None and "talk" not in cmds and "decide" in cmds and voice_approvable(next(reversed(self._approvals.values()))):
-                    return await self._speak("Say yes or no to the open approval, or tap it on your screen.")
+                    return await self._read_again(next(reversed(self._approvals)))
             if questions:
                 if answers:
                     # An option may be named before the question ends; anything else needs the question heard.
-                    named = label and verdict is None and (question_id in self._reading or question_id in self._read)
+                    named = label and verdict is None and question_id in self._begun
                     if asked != question_id and not named:
                         return await self._read_again(question_id)
                     await self._line.reply(question_id, (Answer(options=(label,)) if label else Answer(text=text),))

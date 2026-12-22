@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from panvoice.commands import sensitive
 from panvoice.line import (
     COMMANDS,
     STDIO_LINE_LIMIT,
@@ -48,6 +49,12 @@ from panvoice.line import (
 logger = logging.getLogger(__name__)
 
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
+
+# The PanCode cards a spoken yes may answer, by tool and the class PanCode gives it. PanCode calls every shell command
+# its patterns do not lift "execute", and the wire carries only a clipped, redacted preview of it with no folder, so
+# commands.py cannot vouch for one. Its "read" cards ask for folders outside the project, and its "write" class also
+# covers web posts and wider write access for a worker. All of those wait for a tap.
+VOICE_TOOLS = {"write": "write", "edit": "write", "dispatch": "dispatch"}
 
 RELAYED_BLOCKS = frozenset({"response", "note"})
 _SELF_BIN_PARTS = (".local", "state", "pancode", "self-bin")
@@ -248,6 +255,14 @@ def _parse_question(raw: dict[str, Any]) -> Question:
     )
 
 
+def _needs_tap(request: dict[str, Any]) -> bool:
+    tool, target = request["tool"], str(request.get("target") or "")
+    if request.get("operatorOnly") or VOICE_TOOLS.get(tool) != request["actionClass"]:
+        return True
+    # An edit's target starts with its path; one that is missing, cut short or sensitive is for the screen.
+    return tool != "dispatch" and (not target or "more characters" in target or sensitive(target))
+
+
 def _event(raw: dict[str, Any]) -> LineEvent | None:
     match raw.get("type"):
         case "block" if raw["block"]["kind"] in RELAYED_BLOCKS and raw["block"]["text"].strip():
@@ -256,7 +271,7 @@ def _event(raw: dict[str, Any]) -> LineEvent | None:
             return Phase(raw["status"]["phase"])
         case "approval.open":
             r = raw["request"]
-            return ApprovalOpened(Approval(r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ()))))
+            return ApprovalOpened(Approval(r["requestId"], r["tool"], r["actionClass"], r["reason"], tuple(r.get("consequence", ())), _needs_tap(r)))
         case "approval.closed":
             return ApprovalClosed(raw["requestId"], raw["status"])
         case "question.open":

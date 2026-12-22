@@ -94,7 +94,7 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
 @pytest.mark.asyncio
 async def test_permission_tiering_and_codex_mode(monkeypatch, tmp_path):
     for acp_kind, expected_class, expected_voice in (
-        ("read", "read", True), ("search", "read", True), ("fetch", "read", True),
+        ("read", "read", True), ("search", "unknown", False), ("fetch", "unknown", False),
         ("edit", "write", True), ("move", "write", True), ("execute", "unknown", False),
         ("delete", "destructive", False), ("think", "unknown", False),
         ("switch_mode", "unknown", False), ("other", "unknown", False), (None, "unknown", False),
