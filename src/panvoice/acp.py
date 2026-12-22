@@ -28,7 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from panvoice import __version__
-from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec
+from panvoice.agents import ACP_AGENTS, AGENTS, AGENTS_BY_ID, AgentSpec, missing_runtime, runtime_path
 from panvoice.commands import ordinary_path, routine
 from panvoice.pancode import (
     SessionConflictError,
@@ -347,7 +347,10 @@ class _AcpSession:
         return self.target.session_id
 
     async def initialize(self) -> None:
-        env = {**os.environ, "PATH": _search_path()}
+        path, missing = runtime_path(self._command[0], _search_path())
+        if missing:
+            raise LineError(missing_runtime(ADAPTERS[self.agent], missing))
+        env = {**os.environ, "PATH": path}
         if sys.prefix != sys.base_prefix:  # the daemon's own venv must not become the project's python
             env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if p != os.path.join(sys.prefix, "bin"))
             if env.get("VIRTUAL_ENV") == sys.prefix:

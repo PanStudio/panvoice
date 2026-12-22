@@ -100,6 +100,10 @@ npm install -g @agentclientprotocol/claude-agent-acp   # Claude Code
 npm install -g @agentclientprotocol/codex-acp          # Codex
 ```
 
+Both adapters run on Node.js. The service finds the `node` that npm installed
+them with, including one from a version manager such as nvm. If there is none,
+`panvoice status` lists `node` as missing.
+
 PanVoice cannot attach to an existing Claude Code or Codex terminal session. It
 starts its own subprocesses from Inbox: pick an installed adapter and a git
 repository (up to two levels under `$HOME` or `PANVOICE_PROJECTS`), then start

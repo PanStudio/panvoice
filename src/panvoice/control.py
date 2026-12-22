@@ -19,7 +19,7 @@ from typing import Any
 import urllib.request
 
 from panvoice import __version__
-from panvoice.agents import AGENTS
+from panvoice.agents import ACP_AGENTS, AGENTS, missing_runtime, runtime_path
 from panvoice.pancode import find_pancode_bin, sanitize_path
 from panvoice.push import default_state_dir, write_private_file
 
@@ -167,6 +167,22 @@ def _load_watched() -> list[dict[str, str | None]]:
     return items
 
 
+def _missing_runtimes(env_path: Path) -> dict[str, str]:
+    """What installed ACP adapters need and the service cannot find: interpreter name to the first agent's message."""
+    env = dict(os.environ)
+    with suppress(OSError):  # the service runs with its env file, not with this shell's PATH
+        for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and not key.lstrip().startswith("#"):
+                env[key.strip()] = value.strip().strip("\"'")
+    path = os.pathsep.join([str(Path.home() / ".local" / "bin"), env.get("PATH", "")])
+    found: dict[str, str] = {}
+    for spec in ACP_AGENTS.values():
+        if name := runtime_path(env.get(spec.env_override, "").strip() or spec.command[0], path)[1]:
+            found.setdefault(name, missing_runtime(spec, name))
+    return found
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     env_path, unit_path = _config_paths()
     unit_present, unit_exists, env_present = _check_path(unit_path), _check_path(unit_path, False), _check_path(env_path)
@@ -174,6 +190,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     systemctl_bin, journalctl_bin, ts_bin = shutil.which("systemctl"), shutil.which("journalctl"), _find_tailscale()
     pancode_bin = find_pancode_bin()
     missing = [n for n, b in (("systemctl", systemctl_bin), ("journalctl", journalctl_bin), ("tailscale", ts_bin), ("pancode", pancode_bin)) if not b]
+    runtimes = _missing_runtimes(env_path)
+    missing += runtimes
 
     daemon = _daemon_state(systemctl_bin, unit_present)
     reachable = False
@@ -223,6 +241,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         f"url: {url or 'none'}",
         f"watched: {len(watched)}" + (f" ({watched_text})" if watched_text else ""),
         f"missing: {', '.join(missing) or 'none'}",
+        *runtimes.values(),
         f"actions: {', '.join(actions) or 'none'}",
         *(f"{k}: {v}" for k, v in (("reason", reason), ("next", next_step)) if v),
     ])
