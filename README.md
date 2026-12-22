@@ -122,15 +122,30 @@ history.
 
 ## Approvals
 
-A spoken yes answers only routine approvals: `read`, `write`, `execute`, and
-`dispatch`. Destructive, system-changing, and unclassified actions always wait
-for a tap on the screen. The call checks the action's class, never the words.
+A spoken yes answers only routine approvals. Destructive, system-changing, and
+unclassified actions always wait for a tap on the screen, and so does anything
+PanVoice cannot check. It looks at the action, never the words.
 
-PanCode classifies its own actions. For Claude Code and Codex, PanVoice holds
-for a tap any edit outside the project and any shell command matching its
-destructive/system-modifying patterns (`rm`, `git reset --hard`, `git push
---force`, `sudo`, package installs, and similar). That list is a floor, not
-PanCode's full classifier, so check the card before approving a command.
+A yes or no counts only when a card is the last thing the call said and you
+heard it to the end. If you speak over the card, or anything else is said after
+it, PanVoice reads the card out again and takes your next answer. It then says
+what it approved or denied.
+
+**Claude Code and Codex.** A yes can approve:
+
+- shell commands PanVoice recognises in full: running tests, linters, type
+  checks and builds, looking at git, and reading or searching project files. The
+  list is `src/panvoice/commands.py`. Pipes, chained commands, substitution,
+  redirection, unlisted flags and everything else need a tap.
+- reading or editing a named file in the project.
+
+Files outside the project, web requests, the agent's own search tool, `.git`,
+and files likely to hold secrets, such as `.env` or a private key, need a tap.
+PanVoice judges those files by name, so a secret in an ordinary file is not
+noticed.
+
+**PanCode.** A yes can approve an edit to a project file or a dispatch. Shell
+commands need a tap, because PanCode sends only a shortened preview of them.
 
 ## Phone Settings and battery behavior
 
@@ -273,6 +288,7 @@ also falls back to it when an in-process engine cannot start.
 - `src/panvoice/line.py` — `Line` protocol, `Manifest`, events, and `LineError`
 - `src/panvoice/pancode.py` — PanCode attach v1/v2 `Line` implementation
 - `src/panvoice/acp.py` — ACP `Line`, subprocess manager, permissions, `/api/agents` router
+- `src/panvoice/commands.py` — the shell commands a spoken yes may approve
 - `src/panvoice/server.py`, `push.py` — FastAPI daemon, `WatchHub`, WebRTC offers, per-device Web Push
 - `src/panvoice/cli.py`, `control.py` — CLI entry point and `status`/`install`/`restart`/`logs` control surface
 - `src/panvoice/voice/` — Pipecat call pipeline, `LineBridge`, STT/TTS, turn-taking

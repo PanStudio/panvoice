@@ -21,7 +21,7 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.workers.runner import WorkerRunner
 
 from panvoice.line import Line, Manifest
-from panvoice.voice.bridge import LineBridge
+from panvoice.voice.bridge import CardPlayed, LineBridge
 from panvoice.voice.latency import TurnLatencyObserver
 from panvoice.voice.services import LEMONADE_TTS_SAMPLE_RATE, create_stt
 from panvoice.voice.tts import create_tts
@@ -118,6 +118,7 @@ async def run_call(
             bridge,
             tts,
             transport.output(),
+            CardPlayed(),
         ]
     )
 
