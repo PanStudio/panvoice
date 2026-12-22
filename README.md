@@ -332,6 +332,10 @@ voice picks without live agents, model downloads, or real Web Push delivery.
 Real-phone audio, OS notifications, and battery behavior must be verified on a
 device using the checklist above.
 
+`uv run python scripts/latency.py --agent claude` measures a spoken turn stage
+by stage, on its own daemon, with a headless phone. `--agent fake` needs no
+account; the other agents use their own quota.
+
 ## Limits
 
 - One operator. `PANVOICE_ALLOW` lists the Tailscale logins that may use the
