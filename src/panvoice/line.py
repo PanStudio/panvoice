@@ -43,6 +43,8 @@ class Target:
 @dataclass(frozen=True)
 class Manifest:
     commands: frozenset[str]  # subset of COMMANDS
+    holder: str = ""  # who has control of the session, when commands are missing because this line does not
+    notice: str = ""  # what the operator can do about that, written for a screen
 
 
 @dataclass(frozen=True)

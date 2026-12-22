@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -17,6 +18,62 @@ def _commands_for(role: str, include_reply: bool) -> list[str]:
     if role == "pair":
         cmds.extend(["say", "interrupt", *(["talk"] if os.environ.get("FAKE_PANCODE_TALK") == "1" else [])])
     return [*cmds, "bye"]
+
+
+HELD = ("say", "interrupt", "approve", "deny", "reply")
+
+
+class Control:
+    """PanCode 0.9.14's single input holder, shared by every attach through a file: {"holder", "grant", "links"}."""
+
+    def __init__(self, path: str, out) -> None:
+        self.path, self.out, self.link, self.seen = Path(path), out, f"lnk-{os.getpid()}", None
+
+    def read(self) -> dict:
+        return json.loads(self.path.read_text())
+
+    def write(self, state: dict) -> None:
+        tmp = self.path.with_suffix(f".{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps(state))
+        tmp.replace(self.path)
+
+    def join(self) -> None:
+        state = self.read()
+        self.write({**state, "links": [*state["links"], self.link]})
+        self.publish()
+        threading.Thread(target=self.watch, daemon=True).start()
+
+    def watch(self) -> None:
+        while True:
+            time.sleep(0.01)
+            self.publish()
+
+    def publish(self) -> None:
+        state = self.read()
+        if state == self.seen:
+            return
+        self.seen, holder = state, state["holder"]
+        link = lambda i: {"linkId": i, "surface": "tui" if i == "lnk-owner" else "attach", "isOwner": i == "lnk-owner", "holdsInput": i == holder}
+        self.out({"type": "control", "control": {
+            "seq": time.monotonic_ns(), "sessionId": "s1", "grantState": "held" if holder else "reserved",
+            "holder": link(holder) if holder else None, "you": link(self.link), "links": [link(i) for i in state["links"]],
+            **({"yourGrantId": state["grant"]} if holder == self.link else {}),
+            "transferTargets": [i for i in state["links"] if i != holder],
+        }})
+
+    def hand(self, target: str) -> None:
+        self.write({**self.read(), "holder": target, "grant": f"g-{time.monotonic_ns()}"})
+
+    def refusal(self, cmd: dict) -> str | None:
+        state = self.read()
+        if state["holder"] != self.link:
+            return f"only the current input holder can {cmd['type']}"
+        return None if cmd.get("grantId") == state["grant"] else f"{cmd['type']} requires the holder's current grantId"
+
+    def leave(self) -> None:
+        state = self.read()
+        holder = None if state["holder"] == self.link else state["holder"]
+        self.write({**state, "links": [i for i in state["links"] if i != self.link], "holder": holder})
 
 
 def main() -> int:
@@ -53,7 +110,14 @@ def main() -> int:
     hello: dict = {"type": "hello", "clientId": "c1", "sessionId": args[2], "role": granted}
     if protocol >= 2:
         hello["manifest"] = {"commands": _commands_for(granted, include_reply)}
+    control_file = os.environ.get("FAKE_PANCODE_CONTROL_FILE")
+    control = Control(control_file, out) if control_file else None
+    if control:
+        hello["linkId"] = control.link
+        hello.setdefault("manifest", {"commands": []})["commands"] += ["control.view", "control.handover"]
     out(hello)
+    if control:
+        control.join()
     out({"type": "replay", "blocks": [], "omitted": 0})
     out({"type": "talk.delta", "id": "stray", "text": "Never spoken."})
     if ack_file := os.environ.get("FAKE_PANCODE_ACK_FILE"):
@@ -79,7 +143,20 @@ def main() -> int:
         if cmd.get("v") != protocol:
             out({"type": "error", "code": "unsupported-version", "message": "version mismatch", "command": t})
             continue
-        if t == "brief" and protocol >= 2:
+        if control and t in (*HELD, "control.handover") and (why := control.refusal(cmd)):
+            out({"type": "error", "code": "forbidden", "denialCode": "not-holder", "message": why, "command": t})
+            continue
+        if t == "control.handover":
+            # As in PanCode, a handover takes effect a little later, and a client that has left by then loses it.
+            def hand(target: str = cmd["targetLinkId"]) -> None:
+                control.hand(target)
+                control.publish()
+                out({"type": "ok", "command": "control.handover", "detail": "handed over"})
+
+            timer = threading.Timer(0.05, hand)
+            timer.daemon = True
+            timer.start()
+        elif t == "brief" and protocol >= 2:
             out({"type": "brief", "text": "I'm running tests."})
         elif t == "ask" and protocol >= 2:
             if ROLE_RANK[granted] < ROLE_RANK["approver"]:
@@ -140,6 +217,8 @@ def main() -> int:
         elif t == "bye":
             out({"type": "bye", "reason": "client left"})
             break
+    if control:
+        control.leave()
     return 0
 
 

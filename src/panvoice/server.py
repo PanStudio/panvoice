@@ -201,7 +201,7 @@ def _serialize_event(session: str, host: str | None, event: LineEvent, role: str
         case RunEvent(kind=kind, payload=payload):
             return {"type": "run_event", **base, "kind": kind, "payload": dict(payload), "summary": event.summary()}
         case ManifestChanged(manifest=manifest):
-            return {"type": "manifest", **base, "role": role, "commands": sorted(manifest.commands)}
+            return {"type": "manifest", **base, "role": role, "commands": sorted(manifest.commands), "notice": manifest.notice}
         case Closed(reason=reason):
             return {"type": "closed", **base, "reason": reason}
 
@@ -237,6 +237,7 @@ class WatchHub:
         self._pages_path = self._push.state_dir / "pages.json"
         self._pages: dict[str, dict[str, Any]] = self._load_pages()
         self.live_calls: Counter[tuple[str | None, str]] = Counter()  # calls in progress, by (host, session)
+        self._call_lines: dict[tuple[str | None, str], Line] = {}  # the line of each call in progress
         self._page_tasks: set[asyncio.Task[None]] = set()
         self._close_reasons: dict[tuple[str | None, str], str] = {}
         self._entries: dict[tuple[str | None, str], _WatchedEntry] = {}
@@ -321,7 +322,7 @@ class WatchHub:
         self._broadcast(
             {
                 "type": "watched", "session": session, "host": host,
-                "role": entry.line.role, "commands": sorted(entry.manifest.commands), "watched_at": watched_at,
+                "role": entry.line.role, "commands": sorted(entry.manifest.commands), "notice": entry.manifest.notice, "watched_at": watched_at,
             }
         )
         return entry
@@ -332,6 +333,7 @@ class WatchHub:
             entry = self._entries.get(key)
             result[key] = {
                 "callable": entry is not None,
+                "notice": entry.manifest.notice if entry is not None else "",
                 "watched_at": watched_at,
                 "close_reason": None if entry is not None else self._close_reasons.get(key),
             }
@@ -535,13 +537,40 @@ class WatchHub:
             return local
         return next((e for (_, sid), e in self._entries.items() if sid == session), None)
 
+    @asynccontextmanager
+    async def calling(self, key: tuple[str | None, str], line: Line) -> AsyncIterator[None]:
+        """A call in progress. PanCode gives control to one link, so the watched line lends its own for the call."""
+        self.live_calls[key] += 1
+        self._call_lines[key] = line
+        try:
+            if (entry := self._entries.get(key)) is not None:
+                await self._pass_control(entry.line, line)
+            yield
+        finally:
+            self.live_calls[key] -= 1
+            if self._call_lines.get(key) is line:
+                del self._call_lines[key]
+            if (entry := self._entries.get(key)) is not None:
+                await self._pass_control(line, entry.line)
+
+    @staticmethod
+    async def _pass_control(giver: Line, taker: Line) -> None:
+        if isinstance(giver, AttachLine) and isinstance(taker, AttachLine):
+            with suppress(LineError, OSError):
+                await giver.pass_control(taker.link_id)
+
+    def _acting_line(self, entry: _WatchedEntry) -> Line:
+        """The line that may act on the session: a call's while that call holds control, else the watched one."""
+        call = self._call_lines.get(entry.key)
+        return call if isinstance(call, AttachLine) and entry.manifest.notice and not call.manifest.notice else entry.line
+
     async def say(self, session: str, text: str, host: str | None = None) -> str:
         if (entry := self._find_entry(session, host)) is None:
             raise KeyError(f"session {session!r} is not watched")
         if "talk" not in entry.manifest.commands:
-            return await entry.line.say(text)
+            return await self._acting_line(entry).say(text)
         # A typed talk streams into the thread as one said event that grows clause by clause.
-        talk = await entry.line.talk(text, "text")
+        talk = await self._acting_line(entry).talk(text, "text")
         said, reply = {"type": "said", "session": session, "host": entry.key[0], "kind": "response", "talk": talk.id}, ""
         async for clause in talk:
             reply = f"{reply} {clause}".lstrip()
@@ -554,13 +583,13 @@ class WatchHub:
         key = self._approvals.get(request_id)
         if (entry := self._entries.get(key) if key is not None else None) is None:
             raise KeyError(f"approval {request_id!r} not found")
-        return await entry.line.decide(request_id, allow)
+        return await self._acting_line(entry).decide(request_id, allow)
 
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
         key = self._questions.get(request_id)
         if (entry := self._entries.get(key) if key is not None else None) is None:
             raise KeyError(f"question {request_id!r} not found")
-        return await entry.line.reply(request_id, answers)
+        return await self._acting_line(entry).reply(request_id, answers)
 
     async def close(self) -> None:
         self._closing = True
@@ -686,14 +715,13 @@ def create_app() -> FastAPI:
 
             async def _run() -> None:
                 key = (_normalize_host(host), target_session)
-                hub.live_calls[key] += 1
                 try:
-                    # A page this session sent is the call's first line, as a tap on its push expects.
-                    await run_call(connection, line, manifest, hub.unheard_pages(target_session, key[0]), hub.heard)
+                    async with hub.calling(key, line):
+                        # A page this session sent is the call's first line, as a tap on its push expects.
+                        await run_call(connection, line, manifest, hub.unheard_pages(target_session, key[0]), hub.heard)
                 except Exception:
                     logger.exception("Voice call failed for pc_id=%s", connection.pc_id)
                 finally:
-                    hub.live_calls[key] -= 1
                     call_lines.discard(line)
                     await line.close()
 
@@ -769,6 +797,7 @@ def create_app() -> FastAPI:
                         "callable": info["callable"] if info is not None else (bool(attach_ok) if isinstance(attach_ok, bool) else False),
                         "watched_at": info["watched_at"] if info is not None else None,
                         "close_reason": info["close_reason"] if info is not None else None,
+                        "notice": info["notice"] if info is not None else "",
                     }
                 )
         for item in acp.list_active_sessions():
@@ -806,7 +835,7 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=502, detail=str(exc)) from exc
         return {
             "session": entry.key[1], "host": entry.key[0],
-            "role": entry.line.role, "commands": sorted(entry.manifest.commands),
+            "role": entry.line.role, "commands": sorted(entry.manifest.commands), "notice": entry.manifest.notice,
         }
 
     @app.delete("/api/watch")

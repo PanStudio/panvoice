@@ -71,6 +71,11 @@ and a **Go to live sessions** button without loading ACP projects or history.
 
 - In a PanCode terminal, run `/attach pair` to make the session **callable**.
   `/attach off` hangs up every line.
+- **Control**: PanCode 0.9.14 lets one client at a time give a session work,
+  stop it, or answer its approvals and questions, and that starts as the
+  terminal. Until you hand control over, the phone can only ask. The app shows
+  the command to type in the terminal: `/attach handover <link-id>`. PanVoice
+  gives control back to the terminal when you stop watching the session.
 - **Callable vs watched**: a callable PanCode session can take a direct
   **Call**, but it is not **watched** (no inbox stream or Web Push) until you
   tap **Watch** or open **Reply**. Opening **Reply** starts the watch
