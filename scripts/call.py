@@ -15,6 +15,7 @@ import sys
 import time
 import wave
 from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -234,7 +235,9 @@ async def run_headless_call(
     reply_timeout: float = 30.0,
     lead_in: float = 1.5,
     connect_timeout: float = 15.0,
+    settle: Callable[[UtteranceResult], Awaitable[None]] | None = None,
 ) -> list[UtteranceResult]:
+    """Call a session and speak each WAV in turn; settle(result) can hold the next one until the last is answered."""
     utterances = [(p, load_wav_pcm(p)) for p in wav_paths]
 
     pc = RTCPeerConnection()
@@ -315,6 +318,9 @@ async def run_headless_call(
                 await recorder.wait_for_silence(turn_silence, reply_timeout)
             else:
                 print(f"[{idx}] {path.name}: timeout ({reply_timeout:.1f}s)", flush=True)
+            if settle is not None:
+                await settle(result)
+                await recorder.wait_for_silence(turn_silence, reply_timeout)
 
         return results
     finally:
