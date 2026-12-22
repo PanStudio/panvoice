@@ -164,7 +164,7 @@ def format_approval_speech(approval: Approval, can_decide: bool = True) -> str:
     # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
     reason = approval.reason.strip().rstrip(".")
     lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
-    spoken = [s for s in lines if s[:-1] != approval.tool and _speakable(s)]
+    spoken = [s if s[-1] in ".?!" else f"{s}." for s in lines if s[:-1] != approval.tool and _speakable(s)]
     ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
     if not can_decide:
         ask = "This call can't answer it, so it waits for an answer in the terminal."

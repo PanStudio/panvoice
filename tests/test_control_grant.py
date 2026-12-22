@@ -8,11 +8,11 @@ import pytest
 from pipecat.frames.frames import LLMContextUserTurnFrame, OutputTransportMessageUrgentFrame, TTSSpeakFrame
 from pipecat.processors.frame_processor import FrameDirection
 
-from panvoice.line import LineError, ManifestChanged, Phase, Target
+from panvoice.line import Approval, LineError, ManifestChanged, Target
 from panvoice.pancode import AttachLine
 from panvoice.push import PushService
 from panvoice.server import WatchHub
-from panvoice.voice.bridge import LineBridge
+from panvoice.voice.bridge import LineBridge, format_approval_speech
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -150,6 +150,11 @@ async def test_a_call_says_who_has_control_and_never_asks_for_a_yes_it_cannot_gi
     finally:
         await bridge.cleanup()
         await line.close()
+
+
+def test_what_a_pancode_card_would_do_is_its_own_sentence():
+    card = Approval("r", "bash", "execute", "bash", ("Publishes to origin",), True)
+    assert format_approval_speech(card).endswith("Publishes to origin. Please tap Approve or Deny on your screen.")
 
 
 @pytest.mark.asyncio

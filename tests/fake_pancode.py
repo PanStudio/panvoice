@@ -147,8 +147,15 @@ def main() -> int:
             out({"type": "error", "code": "forbidden", "denialCode": "not-holder", "message": why, "command": t})
             continue
         if t == "control.handover":
-            control.hand(cmd["targetLinkId"])
-            out({"type": "ok", "command": t, "detail": "handed over"})
+            # As in PanCode, a handover takes effect a little later, and a client that has left by then loses it.
+            def hand(target: str = cmd["targetLinkId"]) -> None:
+                control.hand(target)
+                control.publish()
+                out({"type": "ok", "command": "control.handover", "detail": "handed over"})
+
+            timer = threading.Timer(0.05, hand)
+            timer.daemon = True
+            timer.start()
         elif t == "brief" and protocol >= 2:
             out({"type": "brief", "text": "I'm running tests."})
         elif t == "ask" and protocol >= 2:

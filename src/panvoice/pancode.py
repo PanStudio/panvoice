@@ -339,15 +339,19 @@ class AttachLine:
         return {"grantId": self._grant} if self._grant else {}
 
     async def pass_control(self, link_id: str) -> None:
-        """Hand input control to another link of this session, if this line holds it and that link may take it."""
+        """Hand input control to another link of this session, if this line holds it and that link may take it.
+
+        Waits for the host's answer: a line that leaves before then loses the handover, and nobody has control.
+        """
         control = self._control or {}
         if (grant := self._grant) and link_id in control.get("transferTargets", ()):
-            await self._write({"type": "control.handover", "targetLinkId": link_id, "grantId": grant})
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._send({"type": "control.handover", "targetLinkId": link_id, "grantId": grant}), _CONTROL_WAIT)
 
     async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
         self._closed = False
         self._events = asyncio.Queue()
-        self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")}
+        self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply", "control.handover")}
         self._talks = {}
         self._control, self._control_seen = None, asyncio.Event()
         self._proc = await asyncio.create_subprocess_exec(
