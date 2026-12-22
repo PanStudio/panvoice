@@ -16,6 +16,7 @@ import os
 import shlex
 import shutil
 from collections.abc import AsyncIterator, Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -47,6 +48,11 @@ from panvoice.line import (
 )
 
 logger = logging.getLogger(__name__)
+
+# What only the holder of a session's input control may send; each carries the grant the host gave that holder.
+HOLDER_COMMANDS = frozenset({"say", "interrupt", "decide", "reply"})
+_CONTROL_WAIT = 1.0  # seconds for a host whose manifest lists control.view to say who holds control; it follows hello at once
+_SURFACES = {"tui": "The terminal", "gui": "The PanCode app", "acp": "Another app", "headless": "The headless run"}
 
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
@@ -303,12 +309,47 @@ class AttachLine:
         self._hello: asyncio.Future[dict[str, Any]] | None = None
         self._reader: asyncio.Task[None] | None = None
         self._closed = False
+        self.link_id = ""  # this attach in the host's control view; every attach is a link of its own
+        self._control: dict[str, Any] | None = None  # the host's latest view of who holds input control
+        self._control_seen = asyncio.Event()
+
+    @property
+    def manifest(self) -> Manifest:
+        """What the host takes from this line now: its role's commands, less the holder's when it lacks control."""
+        control = self._control
+        if control is None or self._grant or not self._manifest.commands & HOLDER_COMMANDS:
+            return self._manifest
+        holder, take = control.get("holder"), f"/attach handover {self.link_id}"
+        if holder is None:
+            who, how = "Nobody", f"type /attach reclaim and then {take} in its terminal"
+        else:
+            who = _SURFACES.get(holder.get("surface", ""), "Another client")
+            how = f"type {take} in that terminal" if holder.get("surface") == "tui" else f"hand it over there, or with {take}"
+        return Manifest(
+            self._manifest.commands - HOLDER_COMMANDS,
+            who,
+            f"{who} has control of this session, so from here you can only ask. To give it work or answer it from your phone, {how}.",
+        )
+
+    @property
+    def _grant(self) -> str:
+        return (self._control or {}).get("yourGrantId") or ""
+
+    def _with_grant(self) -> dict[str, str]:
+        return {"grantId": self._grant} if self._grant else {}
+
+    async def pass_control(self, link_id: str) -> None:
+        """Hand input control to another link of this session, if this line holds it and that link may take it."""
+        control = self._control or {}
+        if (grant := self._grant) and link_id in control.get("transferTargets", ()):
+            await self._write({"type": "control.handover", "targetLinkId": link_id, "grantId": grant})
 
     async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
         self._closed = False
         self._events = asyncio.Queue()
         self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply")}
         self._talks = {}
+        self._control, self._control_seen = None, asyncio.Event()
         self._proc = await asyncio.create_subprocess_exec(
             *command(self.target.host, args, self._pancode),
             stdin=asyncio.subprocess.PIPE,
@@ -334,15 +375,22 @@ class AttachLine:
         self._version = int(hello.get("v", 1))
         self.role = hello["role"]
         self._manifest = _manifest_from_wire(hello)
-        return self._manifest
+        self.link_id = str(hello.get("linkId") or "")
+        if self.link_id and "control.view" in (hello.get("manifest") or {}).get("commands", ()):
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._control_seen.wait(), _CONTROL_WAIT)
+        return self.manifest
 
     def _require(self, command_name: str) -> None:
-        if command_name not in self._manifest.commands:
+        manifest = self.manifest
+        if command_name not in manifest.commands:
+            if manifest.notice and command_name in HOLDER_COMMANDS:
+                raise LineError(manifest.notice)
             raise LineError(f"role {self.role} cannot {command_name}")
 
     async def say(self, text: str) -> str:
         self._require("say")
-        return (await self._send({"type": "say", "text": text}))["detail"]
+        return (await self._send({"type": "say", "text": text, **self._with_grant()}))["detail"]
 
     async def talk(self, text: str, channel: str) -> Talk:
         self._require("talk")
@@ -350,7 +398,7 @@ class AttachLine:
         talk = Talk(talk_id, lambda: self._write({"type": "talk.cancel", "id": talk_id}))
         self._talks[talk_id] = talk
         try:
-            await self._write({"type": "talk", "id": talk_id, "text": text, "channel": channel})
+            await self._write({"type": "talk", "id": talk_id, "text": text, "channel": channel, **self._with_grant()})
         except LineError:
             del self._talks[talk_id]
             raise
@@ -372,11 +420,11 @@ class AttachLine:
 
     async def interrupt(self) -> str:
         self._require("interrupt")
-        return (await self._send({"type": "interrupt"}))["detail"]
+        return (await self._send({"type": "interrupt", **self._with_grant()}))["detail"]
 
     async def decide(self, request_id: str, allow: bool) -> str:
         self._require("decide")
-        return (await self._send({"type": "approve" if allow else "deny", "requestId": request_id}))["detail"]
+        return (await self._send({"type": "approve" if allow else "deny", "requestId": request_id, **self._with_grant()}))["detail"]
 
     async def reply(self, request_id: str, answers: tuple[Answer, ...]) -> str:
         self._require("reply")
@@ -384,7 +432,7 @@ class AttachLine:
             {**({"options": list(a.options)} if a.options else {}), **({"text": a.text} if a.text else {})}
             for a in answers
         ]
-        return (await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers}))["detail"]
+        return (await self._send({"type": "reply", "requestId": request_id, "answers": wire_answers, **self._with_grant()}))["detail"]
 
     async def ack_page(self, page_id: str) -> None:
         self._require("page.ack")
@@ -402,6 +450,10 @@ class AttachLine:
             return
         try:
             assert self._proc.stdin is not None
+            # The host's owner cannot take control back from a live holder, so a line that leaves returns it.
+            owner = next((link["linkId"] for link in (self._control or {}).get("links", ()) if link.get("isOwner")), "")
+            with suppress(LineError):
+                await self.pass_control(owner)
             self._proc.stdin.write((json.dumps({"v": self._version, "type": "bye"}) + "\n").encode())
             await self._proc.stdin.drain()
             self._proc.stdin.close()
@@ -423,6 +475,16 @@ class AttachLine:
             raise LineError(reply["message"])
         return reply
 
+    def _take_control_view(self, view: dict[str, Any]) -> None:
+        if self._control is not None and view["seq"] <= self._control["seq"]:
+            return
+        before, first = self.manifest, not self._control_seen.is_set()
+        self._control = view
+        self._control_seen.set()
+        # open() returns what the first view allows; later views often change nothing a caller can do.
+        if not first and self.manifest != before:
+            self._events.put_nowait(ManifestChanged(self.manifest))
+
     async def _read(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None and self._proc.stderr is not None
         assert self._hello is not None
@@ -437,7 +499,9 @@ class AttachLine:
                     case "role":
                         self.role = raw["role"]
                         self._manifest = _manifest_from_wire(raw)
-                        self._events.put_nowait(ManifestChanged(self._manifest))
+                        self._events.put_nowait(ManifestChanged(self.manifest))
+                    case "control":
+                        self._take_control_view(raw["control"])
                     case "talk.delta" if raw.get("id") in self._talks:
                         self._talks[raw["id"]].feed(raw["text"])
                     case "talk.done" if raw.get("id") in self._talks:

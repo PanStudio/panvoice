@@ -160,12 +160,14 @@ def format_verdict_speech(approval: Approval, allow: bool) -> str:
     return f"{'Approved' if allow else 'Denied'}: {f'{about[:1].lower()}{about[1:]}' if about else f'the {approval.tool} request'}."
 
 
-def format_approval_speech(approval: Approval) -> str:
+def format_approval_speech(approval: Approval, can_decide: bool = True) -> str:
     # A command line, a path or the bare tool name stays on the screen; the tool and its class say enough aloud.
     reason = approval.reason.strip().rstrip(".")
     lines = (f"{reason[:1].upper()}{reason[1:]}.", *approval.consequence)
     spoken = [s for s in lines if s[:-1] != approval.tool and _speakable(s)]
     ask = "Say yes to approve or no to deny." if voice_approvable(approval) else "Please tap Approve or Deny on your screen."
+    if not can_decide:
+        ask = "This call can't answer it, so it waits for an answer in the terminal."
     return " ".join([f"Approval needed for {approval.tool}, {approval.action_class.replace('_', ' ')}.", *spoken, ask])
 
 
@@ -281,7 +283,7 @@ class LineBridge(FrameProcessor):
 
     async def _read_again(self, card_id: str) -> None:
         card = self._approvals.get(card_id)
-        text = format_approval_speech(card) if card else format_question_speech(self._questions[card_id])
+        text = format_approval_speech(card, "decide" in self._manifest.commands) if card else format_question_speech(self._questions[card_id])
         await self._speak(f"Let me read that one out first. {text}", card_id)
 
     async def cannot_hear(self) -> None:
@@ -364,6 +366,7 @@ class LineBridge(FrameProcessor):
             "name": self._agent_name,
             "state": "speaking" if self._bot_speaking else "thinking" if self._routing or self._owed else "listening",
             "card": card,
+            "notice": self._manifest.notice,
             "hints": " · ".join([hint for need, _, hint in _GUIDE if need & cmds] + ["Help"]),
         }
         if screen != self._screen_sent:
@@ -387,8 +390,13 @@ class LineBridge(FrameProcessor):
             await self._speak(str(exc))
         await self._publish()
 
+    async def _no_control(self) -> None:
+        await self._speak(f"{self._manifest.holder} has control of this session, so I can't do that from here. How to hand it over is on your screen.")
+
     async def _verdict(self, allow: bool, asked: str | None) -> None:
         """Take a yes or no for the card the caller was asked about, or read a card out so it can be answered."""
+        if self._manifest.holder:
+            return await self._no_control()
         by_voice = lambda card_id: "decide" in self._manifest.commands and voice_approvable(self._approvals[card_id])
         if asked in self._approvals:
             if not by_voice(asked):
@@ -410,7 +418,9 @@ class LineBridge(FrameProcessor):
             if _HELP_RE.match(_norm(text)):
                 return await self._speak(" ".join(say for need, say, _ in _GUIDE if need & cmds) or "This call can only listen.")
             # Stop words interrupt a run; while the session is idle there is nothing to stop, so they are just words.
-            if "interrupt" in cmds and self._phase not in ("", *_DONE) and _norm(text) in _STOP:
+            if ("interrupt" in cmds or self._manifest.holder) and self._phase not in ("", *_DONE) and _norm(text) in _STOP:
+                if self._manifest.holder:
+                    return await self._no_control()
                 await self._line.interrupt()
                 self._owed = False
                 return await self._speak("Stopped.")
@@ -516,7 +526,7 @@ class LineBridge(FrameProcessor):
                         self._screen = text
                     case ApprovalOpened(approval=a) if a.request_id not in self._approvals:
                         self._approvals[a.request_id] = a
-                        await self._announce(format_approval_speech(a), a.request_id)
+                        await self._announce(format_approval_speech(a, "decide" in self._manifest.commands), a.request_id)
                     case ApprovalClosed(request_id=request_id):
                         self._approvals.pop(request_id, None)
                         self._held = [(text, card_id) for text, card_id in self._held if card_id != request_id]

@@ -55,7 +55,7 @@ async def test_daemon_watch_sse_approval_say_and_push(monkeypatch, tmp_path):
             assert sub.status_code == 200 and sub.json() == {"ok": True}
 
             body = (await client.post("/api/watch", json={"session": "s1"})).json()
-            assert body == {"session": "s1", "host": None, "role": "pair", "commands": ["ask", "brief", "decide", "interrupt", "reply", "say", "talk"]}
+            assert body == {"session": "s1", "host": None, "role": "pair", "commands": ["ask", "brief", "decide", "interrupt", "reply", "say", "talk"], "notice": ""}
 
             watched_file = state_dir / "watched.json"
             assert stat.S_IMODE(os.stat(watched_file).st_mode) == 0o600
