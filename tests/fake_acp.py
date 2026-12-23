@@ -43,6 +43,8 @@ def request_permission(session_id: str, kind: str | None) -> dict:
     }
     if kind is not None:
         tool_call["kind"] = kind
+    if kind == "execute":
+        tool_call["rawInput"] = {"command": "pytest -q"}
     emit({
         "jsonrpc": "2.0", "id": req_id, "method": "session/request_permission",
         "params": {

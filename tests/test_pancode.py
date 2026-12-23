@@ -10,6 +10,7 @@ from pipecat.frames.frames import (
     OutputTransportMessageUrgentFrame,
     TTSSpeakFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.tests.utils import SleepFrame, run_test
 
@@ -33,7 +34,7 @@ from panvoice.line import (
     voice_approvable,
 )
 from panvoice.pancode import AttachLine
-from panvoice.voice.bridge import LineBridge, match_option, spoken_gist, yes_or_no
+from panvoice.voice.bridge import CardPlayed, LineBridge, match_option, spoken_gist, yes_or_no
 
 FAKE_PANCODE = str(Path(__file__).parent / "fake_pancode.py")
 
@@ -127,7 +128,7 @@ async def _call(line: AttachLine, *turns: str | Frame | dict, pages: tuple[tuple
             turn = LLMContextUserTurnFrame(text=turn, timestamp="")
         frames += [turn, SleepFrame(0.4)] if isinstance(turn, Frame) else [SleepFrame(0.4)]
     try:
-        down, _ = await run_test(bridge, frames_to_send=frames)
+        down, _ = await run_test(Pipeline([bridge, CardPlayed()]), frames_to_send=frames)
     finally:
         await line.close()
     if screens is not None:
@@ -141,7 +142,7 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         monkeypatch.setenv(key, value)
     spoken = await _call(
         AttachLine(Target("s1"), role="pair", pancode=FAKE_PANCODE),
-        "Stop.", "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "hold", InterruptionFrame(), "never mind",
+        "Stop.", "Yes.", "Let's go with dev.", "how is it going", "card", "yes go ahead", "yes go ahead", "hold", InterruptionFrame(), "never mind",
     )
     assert spoken == [
         # The open cards, once each; the replayed response and a delta for an unknown talk stay silent.
@@ -153,9 +154,11 @@ async def test_router_talk_cards_options_and_barge_in(monkeypatch):
         "That one needs a tap on your screen. Please tap Approve or Deny.",
         "Sent.",
         "All quiet.", "Tests pass.",
-        "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
+        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
         "All quiet.", "Tests pass.",
-        "Approved.",
+        # The agent spoke after the card, so the first yes may be an answer to that; the card is read again.
+        "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        "Approved: the dispatch request.",
         # Barge-in cancels the talk; its steer stands, so the steered turn's answer is still spoken.
         "Let me check.",
         "The steered turn is done.",
@@ -186,12 +189,12 @@ async def test_router_say_fallback_pages_and_talk_errors(monkeypatch, tmp_path):
     assert spoken[1:] == [
         # Acks rotate, so two requests in a row do not sound the same.
         "On it.", "All 8 tests passed.", "Sure thing.",
-        "Approval needed for bash, execute. Run the tests. Say yes to approve or no to deny.",
+        "Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
         # Without talk, words that are not a verdict meet the open voice-approvable card, not a say.
-        "Say yes or no to the open approval, or tap it on your screen.",
-        "Approved.",
+        "Let me read that one out first. Approval needed for dispatch, dispatch. Run the tests. Say yes to approve or no to deny.",
+        "Approved: the dispatch request.",
         # A tap on the call screen decides the card that needs one.
-        "Denied.",
+        "Denied: discards local changes.",
     ]
     r1 = {"id": "r1", "kind": "approval", "title": "bash · git destructive", "text": "git reset --hard", "voice": False, "tap": True}
     assert r1 in [sc["card"] for sc in screens] and screens[0]["hints"] == "Ask or tell me anything · Yes or no to approve · Stop · Help"

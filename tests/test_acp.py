@@ -94,12 +94,12 @@ async def test_protocol_mapping_fanout_brief_and_cancel(tmp_path):
 @pytest.mark.asyncio
 async def test_permission_tiering_and_codex_mode(monkeypatch, tmp_path):
     for acp_kind, expected_class, expected_voice in (
-        ("read", "read", True), ("search", "read", True), ("fetch", "read", True),
-        ("edit", "write", True), ("move", "write", True), ("execute", "execute", True),
+        ("read", "read", True), ("search", "unknown", False), ("fetch", "unknown", False),
+        ("edit", "write", True), ("move", "write", True), ("execute", "unknown", False),
         ("delete", "destructive", False), ("think", "unknown", False),
         ("switch_mode", "unknown", False), ("other", "unknown", False), (None, "unknown", False),
     ):
-        assert acp.map_action_class(acp_kind) == expected_class
+        assert acp.map_action_class(acp_kind, paths=["/p/a.py"], cwd="/p") == expected_class
         assert voice_approvable(Approval("id", "tool", expected_class, "reason")) is expected_voice
 
     # ACP calls every shell command execute; one PanCode would hold for a tap is held here too, and so is an edit
@@ -109,7 +109,7 @@ async def test_permission_tiering_and_codex_mode(monkeypatch, tmp_path):
         ("git reset --hard HEAD~1", "git_destructive"), ("sudo make install", "system_modify"), ("pip install x", "system_modify"),
     ):
         call = {"toolCall": {"toolCallId": "t", "kind": "execute", "title": "Run command", "rawInput": {"command": command, "description": "Do it"}}}
-        assert acp._build_approval(1, call, set(), "/p") == Approval("t", "command", expected, command, ("Do it.",))
+        assert acp._build_approval(1, call, set(), "/p") == Approval("t", "command", expected, command, ("Run the tests." if expected == "execute" else "Do it.",))
     for path, expected in (("/p/src/a.py", "write"), ("src/a.py", "write"), ("/etc/hosts", "system_modify"), ("../x", "system_modify")):
         edit = {"toolCall": {"toolCallId": "t", "name": "Write", "kind": "edit", "title": "Write a", "locations": [{"path": path}]}}
         assert acp._build_approval(1, edit, {"t"}, "/p") == Approval("t:2", "Write", expected, "Write a", (path,))
