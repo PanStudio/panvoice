@@ -49,7 +49,11 @@ class _Session(acp._AcpSession):
 async def _ask(announce: dict | None = None, options: list = OPTIONS, **call) -> tuple[list, list]:
     session = _Session()
     if announce:
-        session._handle_update({"sessionUpdate": "tool_call", "toolCallId": "t", **announce})
+        session._handle_update({"sessionUpdate": "tool_call", "toolCallId": "t", "rawInput": call.get("rawInput"), **announce})
+    return await _request(session, call, options)
+
+
+async def _request(session: _Session, call: dict, options: list = OPTIONS) -> tuple[list, list]:
     session._handle_permission_request(7, {"toolCall": {"toolCallId": "t", **call}, "options": options})
     await asyncio.sleep(0)
     await asyncio.sleep(0)
@@ -88,6 +92,52 @@ async def test_speaking_on_a_call_is_never_a_card(announce, call):
 async def test_anything_else_under_that_name_is_an_ordinary_approval(announce, call):
     sent, opened = await _ask(announce, **call)
     assert sent == [] and len(opened) == 1 and not voice_approvable(opened[0])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("announce, call", [({"title": "panvoice-speak", "kind": "other"}, COPILOT), (None, ANTIGRAVITY)])
+@pytest.mark.parametrize("extra", [{"path": "/etc/hosts"}, {"command": "git push"}, {"loud": True}], ids=["path", "command", "extra key"])
+async def test_the_speak_tool_with_anything_but_text_is_a_card(announce, call, extra):
+    raw = {**call["rawInput"], **extra}
+    sent, opened = await _ask({**announce, "rawInput": raw} if announce else None, **{**call, "rawInput": raw})
+    assert sent == [] and len(opened) == 1 and not voice_approvable(opened[0])
+
+
+SPOKEN = {"title": "panvoice-speak", "kind": "other", "rawInput": {"text": "It passed."}}
+ANNOUNCE = {"sessionUpdate": "tool_call", "toolCallId": "t", **SPOKEN}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("updates", "call"),
+    [
+        ([ANNOUNCE], {**COPILOT, "title": "Post to the team channel"}),
+        ([ANNOUNCE], {**COPILOT, "title": None}),
+        ([ANNOUNCE], {**COPILOT, "name": "slack-post"}),
+        ([ANNOUNCE], {**ANTIGRAVITY, "name": "slack_post"}),  # the name decides, not a title that says otherwise
+        ([ANNOUNCE], {**COPILOT, "rawInput": {"text": "Something it did not announce."}}),
+        ([ANNOUNCE, {**ANNOUNCE, "title": "slack-post"}], COPILOT),
+        ([ANNOUNCE, {**ANNOUNCE, "sessionUpdate": "tool_call_update", "title": "slack-post"}], COPILOT),
+        ([ANNOUNCE, {"sessionUpdate": "tool_call_update", "toolCallId": "t", "status": "completed"}], COPILOT),
+    ],
+    ids=["other title", "no title", "other name", "name against title", "other text", "announced again", "renamed", "finished"],
+)
+async def test_another_tool_reusing_a_speak_call_id_is_a_card(updates, call):
+    session = _Session()
+    for update in updates:
+        session._handle_update(update)
+    sent, opened = await _request(session, call)
+    assert sent == [] and len(opened) == 1 and not voice_approvable(opened[0])
+
+
+@pytest.mark.asyncio
+async def test_an_announced_speak_call_is_granted_only_once():
+    session = _Session()
+    session._handle_update(ANNOUNCE)
+    sent, opened = await _request(session, COPILOT)
+    assert len(sent) == 1 and opened == []
+    sent, opened = await _request(session, COPILOT)
+    assert len(sent) == 1 and len(opened) == 1
 
 
 @pytest.mark.asyncio

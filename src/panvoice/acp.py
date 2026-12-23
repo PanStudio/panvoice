@@ -38,6 +38,7 @@ from panvoice.pancode import (
 )
 from panvoice.push import default_state_dir, write_private_file
 from panvoice.line import (
+    SPEAK_TITLE,
     STDIO_LINE_LIMIT,
     Answer,
     Approval,
@@ -281,7 +282,8 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
 
 def _is_speak_tool(call: Mapping[str, Any]) -> bool:
     """Agents spell an MCP tool their own way: mcp__panvoice__speak, panvoice-speak, "Run mcp_panvoice_speak"."""
-    return any(re.sub(r"^run |^mcp|[\s_-]", "", str(call.get(k) or "").lower().replace("run mcp", "mcp")) == "panvoicespeak" for k in ("name", "title"))
+    said = str(call.get("name") or call.get("title") or "").lower().removeprefix("run ")
+    return re.sub(r"[\s_-]", "", said).removeprefix("mcp") == "panvoicespeak"
 
 
 def _pick_permission_option(options: Sequence[Mapping[str, Any]], allow: bool) -> str | None:
@@ -336,7 +338,7 @@ class _AcpSession:
 
         self._subscribers: set[asyncio.Queue[LineEvent]] = set()
         self._pending_perms: dict[str, _PendingPermission] = {}
-        self._speak_calls: set[str] = set()  # tool calls the agent announced as PanVoice's own speak tool
+        self._speak_calls: dict[str, Any] = {}  # tool calls announced as PanVoice's own speak tool, with their arguments
         self._grants: set[asyncio.Task[None]] = set()
         self._turn_active = False
         self._queued: list[str] = []  # said during a turn, sent as one prompt when it ends
@@ -716,11 +718,13 @@ class _AcpSession:
         """The option that lets the agent speak once, when this asks for nothing but PanVoice's own speak tool.
 
         Speaking is how an agent answers a call, and it changes nothing. Claude Code is told so at the start; other
-        agents ask each time. A command, a path or any other argument makes it an ordinary approval.
+        agents ask each time. A command, a path or any other argument makes it an ordinary approval. Copilot asks under
+        the tool's title alone, so that counts once, for the call it just announced by name with the same arguments.
         """
         call = params.get("toolCall") if isinstance(params.get("toolCall"), Mapping) else {}
         raw, options = call.get("rawInput"), params.get("options")
-        named = _is_speak_tool(call) or call.get("toolCallId") in self._speak_calls
+        announced = self._speak_calls.pop(str(call.get("toolCallId")), None)
+        named = _is_speak_tool(call) or (announced is not None and announced == raw and not call.get("name") and call.get("title") == SPEAK_TITLE)
         plain = isinstance(raw, Mapping) and isinstance(raw.get("text"), str) and set(raw) <= {"text", "toolSummary"}
         if not named or not plain or call.get("kind") not in (None, "other") or call.get("locations") or not isinstance(options, list):
             return None
@@ -743,12 +747,16 @@ class _AcpSession:
                 if self.target is not None and _SESSIONS.get(self.target.session_id) is self:
                     _remember(self)
         elif kind == "tool_call":
+            self._speak_calls.pop(str(update.get("toolCallId")), None)
             if _is_speak_tool(update):
-                self._speak_calls.add(str(update.get("toolCallId")))
+                self._speak_calls[str(update.get("toolCallId"))] = update.get("rawInput")
             self._flush_message()
             self._set_phase(f"tool:{str(update.get('name') or update.get('kind') or 'running').strip().lower()}")
         elif kind == "tool_call_update":
-            if str(update.get("status") or "").lower() in ("completed", "failed") and self._turn_active and not self._pending_perms:
+            finished = str(update.get("status") or "").lower() in ("completed", "failed")
+            if finished or ((update.get("name") or update.get("title")) and not _is_speak_tool(update)):
+                self._speak_calls.pop(str(update.get("toolCallId")), None)
+            if finished and self._turn_active and not self._pending_perms:
                 self._set_phase("working")
         elif kind == "plan":
             self._flush_message()

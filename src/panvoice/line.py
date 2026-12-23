@@ -24,6 +24,7 @@ VOICE_APPROVABLE = frozenset({"read", "write", "execute", "dispatch"})
 # asyncio's default of 64 KiB per line is less than a long transcript replay or a file an agent writes.
 STDIO_LINE_LIMIT = 64 * 1024 * 1024
 
+SPEAK_TITLE = "Speak to the operator"  # the speak tool's own title; some agents ask for permission under it
 # How a coding agent PanVoice starts learns to use `panvoice mcp`: MCP server instructions for
 # Claude Code, developer instructions for Codex.
 SPEAK_INSTRUCTION = (

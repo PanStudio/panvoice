@@ -123,8 +123,9 @@ history.
   Antigravity, `read-only` for Codex and `agent` for Copilot on session start,
   and aborts with `LineError` if the adapter refuses the mode switch.
 - **Early support**: Copilot and Antigravity start, answer, speak, ask for
-  approval and resume. Antigravity edited project files without asking in our
-  tests, so watch what you ask it to change.
+  approval and resume. Antigravity does not always ask before it edits a
+  project file, so watch what you ask it to change. In some sessions it does
+  not use the `speak` tool; the call then reads the start of its answer.
 - **Call**, **Reply**, and **Approve**: ACP lines implement the `Line`
   manifest `{say, brief, interrupt, decide}`. PanVoice gives daemon-started
   ACP sessions a `speak` tool via `panvoice mcp` so they can speak concise
