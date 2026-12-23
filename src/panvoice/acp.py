@@ -328,6 +328,7 @@ class _AcpSession:
         self._subscribers: set[asyncio.Queue[LineEvent]] = set()
         self._pending_perms: dict[str, _PendingPermission] = {}
         self._turn_active = False
+        self._queued: list[str] = []  # said during a turn, sent as one prompt when it ends
         self._turn_task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -534,18 +535,21 @@ class _AcpSession:
         if not cleaned:
             raise LineError("message text is required")
         if self._turn_active:
-            raise LineError("I'm still working on the last request. Say stop to interrupt it.")
+            self._queued.append(cleaned)
+            return "queued"
+        await self._prompt(session_id, cleaned)
+        return "sent"
 
+    async def _prompt(self, session_id: str, text: str) -> None:
         self._turn_active = True
         self._set_phase("working")
         try:
-            _, fut = await self._send_rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": cleaned}]})
+            _, fut = await self._send_rpc("session/prompt", {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]})
         except Exception:
             self._turn_active = False
             self._set_phase("idle")
             raise
         self._turn_task = asyncio.create_task(self._await_turn(fut), name=f"acp-turn-{session_id}")
-        return "sent"
 
     async def _await_turn(self, fut: asyncio.Future[dict[str, Any]]) -> None:
         try:
@@ -567,10 +571,18 @@ class _AcpSession:
             self._emit(RunEvent("run.completed", {**agent, "stopReason": stop_reason}))
         elif stop_reason != "cancelled":  # the operator's own stop or deny (Codex ends the turn on a deny) is no outcome
             self._emit(RunEvent("run.failed", {**agent, "stopReason": stop_reason, "reason": stop_reason.replace("_", " ")}))
+        if self._queued and not self._closed and self.target is not None:
+            text = "\n\n".join(self._queued)
+            self._queued.clear()
+            try:
+                return await self._prompt(self.target.session_id, text)  # no idle between: the agent goes straight on
+            except LineError as exc:
+                self._emit(RunEvent("run.failed", {**agent, "reason": str(exc)}))
         self._set_phase("idle")
 
     async def interrupt(self) -> str:
         session_id = self._require_open()
+        self._queued.clear()
         # Release pending permission requests so the agent does not block on cancel.
         for req_id, perm in list(self._pending_perms.items()):
             self._pending_perms.pop(req_id, None)

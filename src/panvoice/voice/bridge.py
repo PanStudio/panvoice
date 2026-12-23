@@ -97,6 +97,7 @@ _TURN_FOLLOWS = 0.1  # seconds within which a finished turn's words follow the e
 _TAP = "That one needs a tap on your screen. Please tap Approve or Deny."
 _DEAF = "I can't hear you right now. Use the text thread, or call me again."
 _DONE = ("idle", "ended")
+_STILL_AFTER = 8.0  # seconds without an answer before the call says it is still there
 
 
 def greeting(name: str) -> str:
@@ -227,6 +228,7 @@ class LineBridge(FrameProcessor):
         self._acks = 0
         self._owed = False  # a say or steered talk whose answer this call speaks when it arrives
         self._answered = False  # that answer was spoken
+        self._requests = 0  # counts what this call asked for
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
         self._user_speaking = False
         self._held: list[tuple[str, str]] = []  # event speech that waits for the user to finish, with its card's id
@@ -347,6 +349,15 @@ class LineBridge(FrameProcessor):
 
     def _owe_answer(self) -> None:
         self._owed, self._answered, self._screen = True, False, ""
+        self._requests += 1
+        self._spawn(self._break_silence(self._requests))
+
+    async def _break_silence(self, request: int) -> None:
+        """Say once that a slow answer is still coming. Never after an open card: a yes answers the last thing said."""
+        await asyncio.sleep(_STILL_AFTER)
+        quiet = not (self._user_speaking or self._bot_speaking or self._routing or self._approvals or self._questions)
+        if request == self._requests and self._owed and not self._answered and quiet:
+            await self._speak("Still working on it.")
 
     async def _publish(self) -> None:
         """Send the call screen its state, open card and hints, when any of them changed."""
@@ -472,7 +483,9 @@ class LineBridge(FrameProcessor):
                 self._owe_answer()
                 await self._speak(self._ack(text))
                 try:
-                    await self._line.say(text)
+                    # Once the last answer was spoken the agent is only writing it down, so the wait is short.
+                    if await self._line.say(text) == "queued" and not owed[1]:
+                        await self._speak("I'll do that next. Say stop to drop everything.")
                 except LineError:
                     # A refused say owes nothing new; the answer of a turn still running stays owed.
                     self._owed, self._answered, self._screen = owed

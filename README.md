@@ -127,8 +127,8 @@ history.
   is only that speak tool, not an attach mechanism.
 - **Limitations vs PanCode**: no `talk` streaming, no `ask` side questions, no
   structured `reply` questions, no `page` / `page.ack` (calling unsupported
-  methods on `AcpLine` raises `LineError`), no mid-turn steering (say "stop"
-  first).
+  methods on `AcpLine` raises `LineError`), no mid-turn steering: what you say
+  during a turn is sent when it ends, and "stop" drops it.
 - **Restarts**: sessions that were live when the daemon stopped are resumed when
   it starts again, watched ones included. A request that was still running is
   lost; ask again.
