@@ -668,7 +668,9 @@ class _AcpSession:
 
     def _handle_permission_request(self, rpc_id: int | str, params: Mapping[str, Any]) -> None:
         self._flush_message()
-        approval = _build_approval(rpc_id, params, set(self._pending_perms), self.cwd)
+        # Each agent numbers its own calls, and a tap names only the id, so ids are kept apart across sessions.
+        taken = {request_id for session in (self, *_SESSIONS.values()) for request_id in session._pending_perms}
+        approval = _build_approval(rpc_id, params, taken, self.cwd)
         raw_options = params.get("options")
         options = tuple(dict(o) for o in raw_options if isinstance(o, Mapping)) if isinstance(raw_options, list) else ()
         self._pending_perms[approval.request_id] = _PendingPermission(rpc_id, approval, options)

@@ -15,6 +15,8 @@ import logging
 import os
 import shlex
 import shutil
+import signal
+from collections import deque
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
 from pathlib import Path
@@ -53,6 +55,9 @@ logger = logging.getLogger(__name__)
 HOLDER_COMMANDS = frozenset({"say", "interrupt", "decide", "reply"})
 _CONTROL_WAIT = 1.0  # seconds for a host whose manifest lists control.view to say who holds control; it follows hello at once
 _SURFACES = {"tui": "The terminal", "gui": "The PanCode app", "acp": "Another app", "headless": "The headless run"}
+
+# Seconds before a host that does not answer is given up on, ssh connection included. A side question runs a model.
+_CLI_TIMEOUT, _START_TIMEOUT, _HELLO_TIMEOUT, _REPLY_TIMEOUT, _ASK_TIMEOUT = 20.0, 90.0, 20.0, 30.0, 180.0
 
 ROLE_COMMANDS = {"observer": frozenset(), "approver": frozenset({"decide"}), "pair": frozenset({"say", "decide"})}
 
@@ -127,24 +132,40 @@ def command(host: str | None, args: Sequence[str], pancode: str = "pancode") -> 
         return [resolve_pancode_bin() if pancode == "pancode" else pancode, *args]
     # A non-interactive ssh shell skips the profile that puts PanCode's installer dir on PATH.
     remote = f'PATH="$HOME/.local/bin:$PATH" exec {shlex.join([pancode, *args])}'
-    return ["ssh", "-T", "-o", "BatchMode=yes", host, remote]
+    return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", host, remote]
+
+
+def _kill(proc: asyncio.subprocess.Process) -> None:
+    """End a PanCode command and whatever it started; each runs in a process group of its own."""
+    with suppress(ProcessLookupError):
+        os.killpg(proc.pid, signal.SIGKILL)
+
+
+async def _run_cli(host: str | None, args: Sequence[str], pancode: str, timeout: float) -> tuple[int | None, bytes, bytes]:
+    proc = await asyncio.create_subprocess_exec(
+        *command(host, args, pancode), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True
+    )
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+    except TimeoutError as exc:
+        raise LineError(f"PanCode on {host or 'this machine'} did not answer in {timeout:.0f} seconds") from exc
+    finally:
+        if proc.returncode is None:
+            _kill(proc)
+            await proc.wait()
+    return proc.returncode, out, err
 
 
 async def list_sessions(host: str | None = None, pancode: str = "pancode") -> list[dict]:
     """Live PanCode sessions on a host, as `pancode session list --json` reports them."""
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *command(host, ["session", "list", "--json"], pancode),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        code, out, err = await _run_cli(host, ["session", "list", "--json"], pancode, _CLI_TIMEOUT)
     except FileNotFoundError:
         if host is None:
             return []  # no PanCode on this machine, so no PanCode sessions: a Claude Code or Codex only install
         raise
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise LineError(err.decode().strip() or f"session list exited {proc.returncode}")
+    if code != 0:
+        raise LineError(err.decode().strip() or f"session list exited {code}")
     data = json.loads(out)
     state_dir = Path(data.get("stateDir") or (Path.home() / ".local" / "state" / "pancode"))
     live: list[dict] = []
@@ -164,18 +185,14 @@ async def _run_pancode_json(
     args: Sequence[str],
     pancode: str,
     label: str,
+    timeout: float | None = None,
 ) -> dict[str, Any]:
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *command(host, args, pancode),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
+        code, out, err = await _run_cli(host, args, pancode, timeout or _CLI_TIMEOUT)
     except FileNotFoundError as exc:
         raise LineError("PanCode CLI is not installed") from exc
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        slug, message = _cli_error_info(out, err, proc.returncode)
+    if code != 0:
+        slug, message = _cli_error_info(out, err, code)
         if slug == "session_live":
             raise SessionConflictError(message)
         raise LineError(message)
@@ -230,7 +247,7 @@ async def start_session(
     if request_id:
         args.extend(["--request-id", request_id])
     args.append("--json")
-    data = await _run_pancode_json(host, args, pancode, "session start")
+    data = await _run_pancode_json(host, args, pancode, "session start", _START_TIMEOUT)
     if data.get("ok") is not True or not isinstance(data.get("session"), dict):
         raise LineError("PanCode did not return a verified live session")
     session = data["session"]
@@ -304,7 +321,9 @@ class AttachLine:
         self._manifest = Manifest(commands=frozenset())
         self._proc: asyncio.subprocess.Process | None = None
         self._events: asyncio.Queue[LineEvent] = asyncio.Queue()
-        self._replies: dict[str, asyncio.Queue[dict[str, Any]]] = {}
+        # The host answers each kind of command in the order it was sent. A command given up on keeps its place, so
+        # its late answer is not taken for the next one's.
+        self._replies: dict[str, deque[asyncio.Future[dict[str, Any]]]] = {}
         self._talks: dict[str, Talk] = {}  # registered until their terminal talk.done or error
         self._hello: asyncio.Future[dict[str, Any]] | None = None
         self._reader: asyncio.Task[None] | None = None
@@ -351,7 +370,7 @@ class AttachLine:
     async def _spawn_and_hello(self, args: Sequence[str]) -> dict[str, Any]:
         self._closed = False
         self._events = asyncio.Queue()
-        self._replies = {name: asyncio.Queue() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply", "control.handover")}
+        self._replies = {name: deque() for name in ("say", "ask", "brief", "interrupt", "approve", "deny", "reply", "control.handover")}
         self._talks = {}
         self._control, self._control_seen = None, asyncio.Event()
         self._proc = await asyncio.create_subprocess_exec(
@@ -359,11 +378,16 @@ class AttachLine:
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
             limit=STDIO_LINE_LIMIT,
         )
         self._hello = asyncio.get_running_loop().create_future()
         self._reader = asyncio.create_task(self._read())
-        return await self._hello
+        try:
+            return await asyncio.wait_for(self._hello, _HELLO_TIMEOUT)
+        except TimeoutError as exc:
+            _kill(self._proc)
+            raise LineError(f"PanCode on {self.target.host or 'this machine'} did not answer in {_HELLO_TIMEOUT:.0f} seconds") from exc
 
     async def open(self) -> Manifest:
         try:
@@ -463,7 +487,7 @@ class AttachLine:
             self._proc.stdin.close()
             await asyncio.wait_for(self._proc.wait(), 5)
         except (TimeoutError, ConnectionError, BrokenPipeError):
-            self._proc.kill()
+            _kill(self._proc)
             await self._proc.wait()
 
     async def _write(self, cmd: dict[str, Any]) -> None:
@@ -473,11 +497,26 @@ class AttachLine:
         await self._proc.stdin.drain()
 
     async def _send(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        await self._write(cmd)
-        reply = await self._replies[cmd["type"]].get()
+        waiting, answer = self._replies[cmd["type"]], asyncio.get_running_loop().create_future()
+        waiting.append(answer)
+        try:
+            await self._write(cmd)
+        except LineError:
+            with suppress(ValueError):
+                waiting.remove(answer)
+            raise
+        timeout = _ASK_TIMEOUT if cmd["type"] == "ask" else _REPLY_TIMEOUT
+        try:
+            reply = await asyncio.wait_for(answer, timeout)
+        except TimeoutError as exc:
+            raise LineError(f"PanCode did not answer in {timeout:.0f} seconds") from exc
         if reply.get("type") == "error":
             raise LineError(reply["message"])
         return reply
+
+    def _answered(self, name: str, reply: dict[str, Any]) -> None:
+        if (waiting := self._replies[name]) and not (answer := waiting.popleft()).done():
+            answer.set_result(reply)
 
     def _take_control_view(self, view: dict[str, Any]) -> None:
         if self._control is not None and view["seq"] <= self._control["seq"]:
@@ -514,11 +553,11 @@ class AttachLine:
                     case "error" if raw.get("id") in self._talks:
                         self._talks.pop(raw["id"]).finish(LineError(raw["message"]))
                     case "brief":
-                        self._replies["brief"].put_nowait(raw)
+                        self._answered("brief", raw)
                     case "answer":
-                        self._replies["ask"].put_nowait(raw)
+                        self._answered("ask", raw)
                     case "ok" | "error" if raw.get("command") in self._replies:
-                        self._replies[raw["command"]].put_nowait(raw)
+                        self._answered(raw["command"], raw)
                     case "error" if not self._hello.done():
                         self._hello.set_exception(LineError(raw["message"]))
                     case _:
@@ -530,15 +569,16 @@ class AttachLine:
             # A line this reader cannot take ends the attach with a Closed, so the hub attaches again; left
             # alone the reader would die and every command and event after it would wait forever.
             logger.exception("attach reader failed for session %s", self.target.session_id)
-            self._proc.kill()
+            _kill(self._proc)
             reason = f"attach reader failed: {exc}"
         reason = reason or (await self._proc.stderr.read()).decode().strip() or "attach ended"
         await self._proc.wait()
         self._closed = True
         if not self._hello.done():
             self._hello.set_exception(LineError(reason))
-        for queue in self._replies.values():
-            queue.put_nowait({"type": "error", "message": reason})
+        for name, waiting in self._replies.items():
+            while waiting:
+                self._answered(name, {"type": "error", "message": reason})
         for talk in self._talks.values():
             talk.finish(LineError(reason))
         self._talks.clear()
