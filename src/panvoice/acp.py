@@ -38,7 +38,6 @@ from panvoice.pancode import (
 )
 from panvoice.push import default_state_dir, write_private_file
 from panvoice.line import (
-    SPEAK_INSTRUCTION,
     STDIO_LINE_LIMIT,
     Answer,
     Approval,
@@ -154,6 +153,7 @@ def list_installed_adapters() -> list[dict[str, Any]]:
                     "mode": "start",
                     "installed": True,
                     "command": cmd[0],
+                    "guidance": spec.guidance,
                 }
             )
     return installed
@@ -245,6 +245,10 @@ def _format_duration(seconds: float) -> str:
     return f"{n} {unit}{'' if n == 1 else 's'}"
 
 
+# The names agents give the file a tool works on, folded: file_path, fileName, Path, AbsolutePath.
+_PATH_KEYS = frozenset({"path", "filepath", "filename", "file", "notebookpath", "absolutepath", "targetfile", "directory"})
+
+
 def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: set[str], cwd: str) -> Approval:
     tc = params.get("toolCall") if isinstance(params.get("toolCall"), Mapping) else {}
     raw_id = str(tc.get("toolCallId") or f"acp-{rpc_id}")
@@ -261,7 +265,7 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
     tool = str(tc.get("name") or ("command" if command else kind) or "tool")
     reason = command or str(tc.get("title") or f"{tool} permission requested")
     locs = tc.get("locations") if isinstance(tc.get("locations"), list) else ()
-    named = [loc.get("path") for loc in locs if isinstance(loc, Mapping)] + [raw.get(k) for k in ("file_path", "filePath", "notebook_path", "path")]
+    named = [loc.get("path") for loc in locs if isinstance(loc, Mapping)] + [v for k, v in raw.items() if re.sub(r"[\s_-]", "", str(k)).lower() in _PATH_KEYS]
     paths = list(dict.fromkeys(p for p in named if isinstance(p, str) and p))
     description = raw["description"].strip() if isinstance(raw.get("description"), str) else ""
     # A command that runs in a folder outside the project is not one its relative paths can vouch for.
@@ -273,6 +277,11 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
         description = routine(command, cwd) or description
     described = [f"{description.rstrip('.')}."] if description else []  # a sentence, so speech does not run it into the next
     return Approval(request_id, tool, action_class, reason, (*described, *paths[:3]))
+
+
+def _is_speak_tool(call: Mapping[str, Any]) -> bool:
+    """Agents spell an MCP tool their own way: mcp__panvoice__speak, panvoice-speak, "Run mcp_panvoice_speak"."""
+    return any(re.sub(r"^run |^mcp|[\s_-]", "", str(call.get(k) or "").lower().replace("run mcp", "mcp")) == "panvoicespeak" for k in ("name", "title"))
 
 
 def _pick_permission_option(options: Sequence[Mapping[str, Any]], allow: bool) -> str | None:
@@ -327,6 +336,8 @@ class _AcpSession:
 
         self._subscribers: set[asyncio.Queue[LineEvent]] = set()
         self._pending_perms: dict[str, _PendingPermission] = {}
+        self._speak_calls: set[str] = set()  # tool calls the agent announced as PanVoice's own speak tool
+        self._grants: set[asyncio.Task[None]] = set()
         self._turn_active = False
         self._queued: list[str] = []  # said during a turn, sent as one prompt when it ends
         self._turn_task: asyncio.Task[None] | None = None
@@ -356,8 +367,7 @@ class _AcpSession:
             env["PATH"] = os.pathsep.join(p for p in env["PATH"].split(os.pathsep) if p != os.path.join(sys.prefix, "bin"))
             if env.get("VIRTUAL_ENV") == sys.prefix:
                 del env["VIRTUAL_ENV"]
-        if self.agent == "codex":  # codex-acp merges CODEX_CONFIG into every session's config
-            env.setdefault("CODEX_CONFIG", json.dumps({"developer_instructions": SPEAK_INSTRUCTION}))
+        env = {**ADAPTERS[self.agent].env, **env}
         self._proc = await asyncio.create_subprocess_exec(
             *self._command,
             cwd=self.cwd,
@@ -384,10 +394,14 @@ class _AcpSession:
         try:
             await self.initialize()
             if resume:
-                if "resume" not in self._session_capabilities():
+                if (method := self.resume_method()) is None:
                     raise LineError(f"adapter {self.agent!r} does not support resuming sessions")
-                session_result = await self._rpc("session/resume", self._session_params({"sessionId": resume, "cwd": self.cwd}))
+                session_result = await self._rpc(method, self._session_params({"sessionId": resume, "cwd": self.cwd}))
                 session_id = str(session_result.get("sessionId") or resume)
+                # session/load replays the whole history; none of it is news.
+                self._msg_buf.clear()
+                self._msg_id = None
+                self.phase = "idle"
             else:
                 session_result = await self._rpc("session/new", self._session_params({"cwd": self.cwd}))
                 session_id = str(session_result["sessionId"])
@@ -397,6 +411,12 @@ class _AcpSession:
         except BaseException:
             await self.shutdown("startup failed")
             raise
+
+    def resume_method(self) -> str | None:
+        """How this agent takes up an earlier session, from what it declares, or None when it cannot."""
+        if "resume" in self._session_capabilities():
+            return "session/resume"
+        return "session/load" if self.capabilities.get("loadSession") is True else None
 
     def _session_capabilities(self) -> Mapping[str, Any]:
         caps = self.capabilities.get("sessionCapabilities")
@@ -416,10 +436,8 @@ class _AcpSession:
             "args": ["mcp"],
             "env": [{"name": k, "value": v} for k, v in env.items()],
         }
-        params = {**base, "mcpServers": [server]}
-        if self.agent == "claude":  # speaking is never a permission prompt
-            params["_meta"] = {"claudeCode": {"options": {"allowedTools": ["mcp__panvoice__speak"]}}}
-        return params
+        meta = ADAPTERS[self.agent].session_meta
+        return {**base, "mcpServers": [server], **({"_meta": dict(meta)} if meta else {})}
 
     async def _configure_session(self, session_id: str, session_result: Mapping[str, Any]) -> None:
         # Enforce user-approval mode so tool calls surface through session/request_permission.
@@ -680,6 +698,11 @@ class _AcpSession:
 
     def _handle_permission_request(self, rpc_id: int | str, params: Mapping[str, Any]) -> None:
         self._flush_message()
+        if (granted := self._speak_grant(params)) is not None:
+            task = asyncio.create_task(self._send_json({"jsonrpc": "2.0", "id": rpc_id, "result": {"outcome": {"outcome": "selected", "optionId": granted}}}))
+            self._grants.add(task)
+            task.add_done_callback(self._grants.discard)
+            return
         # Each agent numbers its own calls, and a tap names only the id, so ids are kept apart across sessions.
         taken = {request_id for session in (self, *_SESSIONS.values()) for request_id in session._pending_perms}
         approval = _build_approval(rpc_id, params, taken, self.cwd)
@@ -688,6 +711,20 @@ class _AcpSession:
         self._pending_perms[approval.request_id] = _PendingPermission(rpc_id, approval, options)
         self._set_phase("awaiting-approval")
         self._emit(ApprovalOpened(approval))
+
+    def _speak_grant(self, params: Mapping[str, Any]) -> str | None:
+        """The option that lets the agent speak once, when this asks for nothing but PanVoice's own speak tool.
+
+        Speaking is how an agent answers a call, and it changes nothing. Claude Code is told so at the start; other
+        agents ask each time. A command, a path or any other argument makes it an ordinary approval.
+        """
+        call = params.get("toolCall") if isinstance(params.get("toolCall"), Mapping) else {}
+        raw, options = call.get("rawInput"), params.get("options")
+        named = _is_speak_tool(call) or call.get("toolCallId") in self._speak_calls
+        plain = isinstance(raw, Mapping) and isinstance(raw.get("text"), str) and set(raw) <= {"text", "toolSummary"}
+        if not named or not plain or call.get("kind") not in (None, "other") or call.get("locations") or not isinstance(options, list):
+            return None
+        return next((str(o["optionId"]) for o in options if isinstance(o, Mapping) and o.get("kind") == "allow_once" and o.get("optionId")), None)
 
     def _handle_update(self, update: Mapping[str, Any]) -> None:
         kind = update.get("sessionUpdate")
@@ -706,6 +743,8 @@ class _AcpSession:
                 if self.target is not None and _SESSIONS.get(self.target.session_id) is self:
                     _remember(self)
         elif kind == "tool_call":
+            if _is_speak_tool(update):
+                self._speak_calls.add(str(update.get("toolCallId")))
             self._flush_message()
             self._set_phase(f"tool:{str(update.get('name') or update.get('kind') or 'running').strip().lower()}")
         elif kind == "tool_call_update":
@@ -986,7 +1025,7 @@ async def list_resumable_sessions(agent: str, cwd: str, command: Sequence[str] |
     try:
         await session.initialize()
         session_caps = session._session_capabilities()
-        can_resume = "resume" in session_caps
+        can_resume = session.resume_method() is not None
         if not can_resume or "list" not in session_caps:
             return {"sessions": [], "supported": can_resume}
 

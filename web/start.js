@@ -43,9 +43,9 @@ function fillSelect(select, items, emptyText, toOption) {
   select.disabled = false;
 }
 
-function setBanner(el, message) {
-  el.textContent = message || "";
-  el.hidden = !message;
+function setBanner(el, message, note = "") {
+  el.textContent = [note, message].filter(Boolean).join(" ");
+  el.hidden = !el.textContent;
 }
 
 export function renderStartSession(container, options) {
@@ -149,7 +149,8 @@ export function renderStartSession(container, options) {
           ? `${summaryParts.join(", ")} in this project.`
           : data?.supported
             ? "No prior sessions in this project."
-            : "This adapter starts fresh sessions only."
+            : "This adapter starts fresh sessions only.",
+        adapter.mode === "start" ? adapter.guidance : ""
       );
     } catch (err) {
       if (destroyed || seq !== choiceSeq || !canStart(selectedAdapter())) return;

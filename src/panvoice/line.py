@@ -37,7 +37,7 @@ SPEAK_INSTRUCTION = (
 class Target:
     session_id: str
     host: str | None = None  # None means this machine
-    agent: str = "pancode"  # which line serves it: pancode, claude or codex
+    agent: str = "pancode"  # which line serves it: an id from agents.py
 
 
 @dataclass(frozen=True)

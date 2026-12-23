@@ -101,6 +101,7 @@ def handle_prompt(rpc_id: int, params: dict) -> None:
 def main() -> None:
     global _MODE
     fail_set_mode = os.environ.get("FAKE_ACP_FAIL_SET_MODE") == "1"
+    load_only = os.environ.get("FAKE_ACP_LOAD_ONLY") == "1"  # as Copilot: no resume, and load replays the history
     session_counter = 0
 
     for raw in sys.stdin:
@@ -117,7 +118,7 @@ def main() -> None:
 
         method, params, rpc_id = msg.get("method"), msg.get("params") or {}, msg.get("id")
         if method == "initialize":
-            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "0.1.0"}, "agentCapabilities": {"sessionCapabilities": {"list": {}, "resume": {}}}}})
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake-acp", "version": "0.1.0"}, "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"list": {}} if load_only else {"list": {}, "resume": {}}}}})
         elif method == "session/new":
             session_counter += 1
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": f"fake-sess-{session_counter}", "modes": {"currentModeId": _MODE, "availableModes": [{"id": "default", "name": "Manual"}, {"id": "read-only", "name": "Ask for approval"}, {"id": "auto", "name": "Auto"}]}}})
@@ -129,7 +130,12 @@ def main() -> None:
                 emit({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
         elif method == "session/list":
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessions": [{"sessionId": "hist-1", "cwd": params.get("cwd", ""), "title": "Prior session", "updatedAt": "2026-12-10T12:00:00Z"}]}})
-        elif method == "session/resume":
+        elif method == "session/load" and load_only:
+            notify_chunk(params["sessionId"], "An old answer.")
+            notify_update(params["sessionId"], {"sessionUpdate": "tool_call", "toolCallId": "old", "kind": "read", "title": "Old read"})
+            notify_chunk(params["sessionId"], "Another old answer.")
+            emit({"jsonrpc": "2.0", "id": rpc_id, "result": {}})
+        elif method == "session/resume" and not load_only:
             emit({"jsonrpc": "2.0", "id": rpc_id, "result": {"sessionId": params["sessionId"]}})
         elif method == "session/prompt":
             threading.Thread(target=handle_prompt, args=(rpc_id, params), daemon=True).start()
