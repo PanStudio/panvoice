@@ -2,7 +2,9 @@ import { deleteOffer, patchOffer, postOffer } from "./api.js";
 
 const PING_INTERVAL_MS = 1000;
 const ICE_BATCH_MS = 40;
-const DISCONNECT_GRACE_MS = 4000;
+// Changing networks takes a phone off the tailnet for seconds, and the call picks up again by itself.
+// The daemon gives a silent phone about 30 seconds.
+const DISCONNECT_GRACE_MS = 25000;
 const METER_MS = 20;
 const REMOTE_SPEECH = 250 / 32768; // the int16 level the daemon and scripts/call.py count as speech
 const LOCAL_SPEECH = 0.02; // a phone mic hears its room above the reply threshold
@@ -71,6 +73,7 @@ export class CallController {
       notice: this._notice,
       noticeKind: this._noticeKind,
       iceState: this._iceState,
+      reconnecting: this._disconnectTimer !== null,
       panos: this._panos,
     };
   }
@@ -234,8 +237,11 @@ export class CallController {
       if (token !== this._token) return;
       const cs = pc.connectionState;
       if (cs === "connected") {
-        clearTimeout(this._disconnectTimer);
-        this._disconnectTimer = null;
+        if (this._disconnectTimer !== null) {
+          clearTimeout(this._disconnectTimer);
+          this._disconnectTimer = null;
+          this._emit();
+        }
         if (this._state !== "connected") {
           this._state = "connected";
           this._startedAt = Date.now();
@@ -250,6 +256,7 @@ export class CallController {
             this.hangup({ notice: "Call disconnected.", noticeKind: "warn" });
           }
         }, DISCONNECT_GRACE_MS);
+        this._emit();
       } else if (cs === "failed") {
         this.hangup({ notice: "Call connection failed.", noticeKind: "error" });
       } else if (cs === "closed" && this.isActive()) {
