@@ -112,7 +112,7 @@ async def test_permission_tiering_and_codex_mode(monkeypatch, tmp_path):
         assert acp._build_approval(1, call, set(), "/p") == Approval("t", "command", expected, command, ("Run the tests." if expected == "execute" else "Do it.",))
     for path, expected in (("/p/src/a.py", "write"), ("src/a.py", "write"), ("/etc/hosts", "system_modify"), ("../x", "system_modify")):
         edit = {"toolCall": {"toolCallId": "t", "name": "Write", "kind": "edit", "title": "Write a", "locations": [{"path": path}]}}
-        assert acp._build_approval(1, edit, {"t"}, "/p") == Approval("t:2", "Write", expected, "Write a", (path,))
+        assert acp._build_approval(1, edit, {"t"}, "/p") == Approval("t:2", "Write", expected, f"Write a: {path.removeprefix('/p/')}", (path,))
 
     repo = _init_git_repo(tmp_path / "repo")
     target = await acp.start_session("codex", str(repo), command=FAKE_ACP_CMD)

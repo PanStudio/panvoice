@@ -268,6 +268,8 @@ def _build_approval(rpc_id: int | str, params: Mapping[str, Any], existing_ids: 
     locs = tc.get("locations") if isinstance(tc.get("locations"), list) else ()
     named = [loc.get("path") for loc in locs if isinstance(loc, Mapping)] + [v for k, v in raw.items() if re.sub(r"[\s_-]", "", str(k)).lower() in _PATH_KEYS]
     paths = list(dict.fromkeys(p for p in named if isinstance(p, str) and p))
+    if not command and paths and not any(Path(p).name in reason for p in paths):  # Copilot titles every edit "Edit file"
+        reason = f"{reason}: {os.path.relpath(paths[0], cwd) if Path(paths[0]).is_relative_to(cwd) else paths[0]}"
     description = raw["description"].strip() if isinstance(raw.get("description"), str) else ""
     # A command that runs in a folder outside the project is not one its relative paths can vouch for.
     where = raw.get("cwd")

@@ -232,6 +232,8 @@ class LineBridge(FrameProcessor):
         self._screen = ""  # the owed turn's latest screen text, spoken as a gist when no response was
         self._user_speaking = False
         self._held: list[tuple[str, str]] = []  # event speech that waits for the user to finish, with its card's id
+        self._early: list[str] = []  # answers the agent spoke while a card was still open
+        self._deciding = ""  # the card this call is deciding now
         self._asking = ""  # the card that is the last thing this call said, or empty once anything else is said
         self._asked_at: float | None = None  # when that card finished playing
         self._utterance = 0  # counts what this call says
@@ -389,10 +391,7 @@ class LineBridge(FrameProcessor):
         request_id, cmds = str(message.get("id")), self._manifest.commands
         try:
             if request_id in self._approvals and "decide" in cmds:
-                allow, card = message.get("allow") is True, self._approvals[request_id]
-                await self._line.decide(request_id, allow)
-                self._approvals.pop(request_id, None)
-                await self._speak(format_verdict_speech(card, allow))
+                await self._decide(request_id, message.get("allow") is True)
             elif request_id in self._questions and "reply" in cmds and isinstance(option := message.get("option"), str):
                 await self._line.reply(request_id, (Answer(options=(option,)),))
                 self._questions.pop(request_id, None)
@@ -400,6 +399,30 @@ class LineBridge(FrameProcessor):
         except LineError as exc:
             await self._speak(str(exc))
         await self._publish()
+
+    async def _decide(self, card_id: str, allow: bool) -> None:
+        card, self._deciding = self._approvals[card_id], card_id
+        try:
+            await self._line.decide(card_id, allow)
+        finally:
+            self._deciding = ""
+        self._approvals.pop(card_id, None)
+        await self._speak(format_verdict_speech(card, allow))
+        await self._card_settled(allow)
+
+    async def _card_settled(self, allowed: bool) -> None:
+        """Speak what the agent said while cards were open once all are approved. After a no it is not true, so drop it."""
+        if not allowed:
+            self._early.clear()
+        elif not self._approvals:
+            early, self._early = self._early, []
+            for text in early:
+                await self._answer(text)
+
+    async def _answer(self, text: str) -> None:
+        self._answered = True
+        self._owed = self._phase not in _DONE
+        await self._announce(text)
 
     async def _no_control(self) -> None:
         await self._speak(f"{self._manifest.holder} has control of this session, so I can't do that from here. How to hand it over is on your screen.")
@@ -412,10 +435,7 @@ class LineBridge(FrameProcessor):
         if asked in self._approvals:
             if not by_voice(asked):
                 return await self._speak(_TAP)
-            card = self._approvals[asked]
-            await self._line.decide(asked, allow)
-            self._approvals.pop(asked, None)
-            return await self._speak(format_verdict_speech(card, allow))
+            return await self._decide(asked, allow)
         # No open card was the last thing the caller heard in full, so the answer may be to something else.
         newest = next(reversed(self._approvals))
         await (self._read_again(newest) if by_voice(newest) else self._speak(_TAP))
@@ -532,17 +552,22 @@ class LineBridge(FrameProcessor):
                         elif phase == "idle" and self._line.target.agent != "pancode":
                             self._owed = False  # an ACP turn that ended with nothing to say, such as a denied Codex command
                     case Said(text=text, kind="response") if self._owed:
-                        self._answered = True
-                        self._owed = self._phase not in _DONE
-                        await self._announce(text)
+                        # An ACP agent can speak and ask in one step: "I added it", before anyone allowed it. PanCode's
+                        # open card may be another worker's, so its answers do not wait.
+                        if self._approvals and self._line.target.agent != "pancode":
+                            self._early.append(text)
+                        else:
+                            await self._answer(text)
                     case Said(text=text, kind="screen") if self._owed:
                         self._screen = text
                     case ApprovalOpened(approval=a) if a.request_id not in self._approvals:
                         self._approvals[a.request_id] = a
                         await self._announce(format_approval_speech(a, "decide" in self._manifest.commands), a.request_id)
-                    case ApprovalClosed(request_id=request_id):
-                        self._approvals.pop(request_id, None)
+                    case ApprovalClosed(request_id=request_id, status=status):
+                        known = self._approvals.pop(request_id, None)
                         self._held = [(text, card_id) for text, card_id in self._held if card_id != request_id]
+                        if known and request_id != self._deciding:  # answered elsewhere, or cancelled
+                            await self._card_settled(status == "granted")
                     case QuestionOpened(request_id=request_id, questions=questions) if request_id not in self._questions:
                         self._questions[request_id] = questions
                         await self._announce(format_question_speech(questions), request_id)
