@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
+from pathlib import Path
+import re
+import shutil
+
+_ENV_SHEBANG_RE = re.compile(rb"#!\s*\S*/env\s+(?:-S\s+)?([^\s=]+)")
 
 
 @dataclass(frozen=True)
@@ -57,3 +63,28 @@ AGENTS: tuple[AgentSpec, ...] = (
 
 AGENTS_BY_ID: dict[str, AgentSpec] = {spec.id: spec for spec in AGENTS}
 ACP_AGENTS: dict[str, AgentSpec] = {spec.id: spec for spec in AGENTS if spec.mode == "acp"}
+
+
+def runtime_path(program: str, path: str) -> tuple[str, str | None]:
+    """The PATH that runs `program`, and the interpreter it needs when none can be found.
+
+    A service's PATH often lacks a node that a version manager adds to the shell. npm links a global command
+    into <prefix>/lib/node_modules, beside the <prefix>/bin/node it was installed with, so the link leads there.
+    """
+    if (found := shutil.which(program, path=path)) is None:
+        return path, None
+    try:
+        with open(found, "rb") as script:
+            match = _ENV_SHEBANG_RE.match(script.readline(256))
+    except OSError:
+        return path, None
+    if match is None or shutil.which(name := match.group(1).decode(errors="replace"), path=path):
+        return path, None
+    for parent in Path(found).resolve().parents:
+        if shutil.which(name, path=str(parent / "bin")):
+            return os.pathsep.join([path, str(parent / "bin")]), None  # last, so it shadows nothing
+    return path, name
+
+
+def missing_runtime(spec: AgentSpec, name: str) -> str:
+    return f"{spec.name} needs {name}, and PanVoice cannot find it. Install {name}, then run panvoice install --force in a shell that has it."
