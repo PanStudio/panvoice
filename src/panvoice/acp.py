@@ -36,7 +36,7 @@ from panvoice.pancode import (
     resolve_pancode_bin,
     start_session as start_pancode_session,
 )
-from panvoice.push import default_state_dir
+from panvoice.push import default_state_dir, write_private_file
 from panvoice.line import (
     SPEAK_INSTRUCTION,
     STDIO_LINE_LIMIT,
@@ -393,7 +393,7 @@ class _AcpSession:
             self.target = Target(session_id=session_id, host=None, agent=self.agent)
             await self._configure_session(session_id, session_result)
             return self.target
-        except Exception:
+        except BaseException:
             await self.shutdown("startup failed")
             raise
 
@@ -691,6 +691,8 @@ class _AcpSession:
         elif kind == "session_info_update":
             if isinstance(update.get("title"), str) and (title := update["title"].strip()):
                 self.title = title
+                if self.target is not None and _SESSIONS.get(self.target.session_id) is self:
+                    _remember(self)
         elif kind == "tool_call":
             self._flush_message()
             self._set_phase(f"tool:{str(update.get('name') or update.get('kind') or 'running').strip().lower()}")
@@ -728,6 +730,8 @@ class _AcpSession:
         if self._proc is not None and self._proc.returncode is None:
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+        if self.target is not None and _SESSIONS.get(self.target.session_id) is self:
+            _forget_later(self.target.session_id)
         reason = self._stderr_tail[-1] if self._stderr_tail else f"{self.agent} adapter exited"
         self._close_state(reason, flush=True)
 
@@ -832,6 +836,58 @@ class AcpLine:
 
 _SESSIONS: dict[str, _AcpSession] = {}
 
+# What a restarted daemon needs to resume the sessions that were live when it stopped, by session id; kept on disk.
+_SAVED: dict[str, dict[str, str]] = {}
+_FORGETTING: dict[str, asyncio.TimerHandle] = {}
+_EXIT_SETTLE = 10.0  # seconds; systemd stops the adapters with the daemon, so only an exit the daemon outlives ends a session
+
+
+def _saved_path() -> Path:
+    return default_state_dir() / "agents.json"
+
+
+def _write_saved() -> None:
+    write_private_file(_saved_path(), json.dumps(list(_SAVED.values()), indent=2).encode())
+
+
+def _remember(session: _AcpSession) -> None:
+    assert session.target is not None
+    session_id = session.target.session_id
+    if (timer := _FORGETTING.pop(session_id, None)) is not None:
+        timer.cancel()
+    _SAVED[session_id] = {"session": session_id, "agent": session.agent, "cwd": session.cwd, "title": session.title}
+    _write_saved()
+
+
+def _forget(session_id: str) -> None:
+    _FORGETTING.pop(session_id, None)
+    if _SAVED.pop(session_id, None) is not None:
+        _write_saved()
+
+
+def _forget_later(session_id: str) -> None:
+    _FORGETTING[session_id] = asyncio.get_running_loop().call_later(_EXIT_SETTLE, _forget, session_id)
+
+
+async def restore_sessions() -> None:
+    """Resume the sessions that were live when the daemon last stopped. A turn that was running then is lost."""
+    with suppress(OSError, ValueError, KeyError, TypeError):
+        _SAVED.update({r["session"]: r for r in json.loads(_saved_path().read_text(encoding="utf-8")) if r["agent"] and r["cwd"]})
+    for session_id, record in list(_SAVED.items()):
+        if has_session(session_id):
+            continue
+        try:
+            target = await start_session(record["agent"], record["cwd"], resume=session_id)
+        except (LineError, OSError) as exc:
+            logger.warning("Could not resume %s session %s: %s", record["agent"], session_id, exc)
+            _forget(session_id)
+            continue
+        if target.session_id != session_id:
+            _forget(session_id)
+        elif record.get("title"):
+            _SESSIONS[session_id].title = record["title"]
+            _remember(_SESSIONS[session_id])
+
 
 def _get_session(session_id: str) -> _AcpSession | None:
     session = _SESSIONS.get(session_id)
@@ -873,6 +929,7 @@ async def start_session(agent: str, cwd: str, resume: str | None = None, command
     if existing is not None and existing is not session:
         await existing.shutdown("replaced by resumed session")
     _SESSIONS[target.session_id] = session
+    _remember(session)
     return target
 
 
@@ -891,6 +948,7 @@ async def end_session(session_id: str) -> bool:
     session = _SESSIONS.pop(session_id, None)
     if session is None:
         return False
+    _forget(session_id)
     await session.shutdown("session ended")
     return True
 
@@ -902,6 +960,11 @@ def list_active_sessions() -> list[dict[str, Any]]:
 async def close_all() -> None:
     sessions = list(_SESSIONS.values())
     _SESSIONS.clear()
+    # Only from memory: the file is what the next start resumes.
+    for timer in _FORGETTING.values():
+        timer.cancel()
+    _FORGETTING.clear()
+    _SAVED.clear()
     if sessions:
         await asyncio.gather(*(s.shutdown("daemon shutting down") for s in sessions), return_exceptions=True)
 

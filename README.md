@@ -128,8 +128,10 @@ history.
 - **Limitations vs PanCode**: no `talk` streaming, no `ask` side questions, no
   structured `reply` questions, no `page` / `page.ack` (calling unsupported
   methods on `AcpLine` raises `LineError`), no mid-turn steering (say "stop"
-  first), and ACP sessions end when the daemon restarts (resume from history
-  when supported).
+  first).
+- **Restarts**: sessions that were live when the daemon stopped are resumed when
+  it starts again, watched ones included. A request that was still running is
+  lost; ask again.
 
 ## Approvals
 
@@ -235,7 +237,7 @@ repository):
   rule exists, never guessed). `daemon` is one of `active`, `inactive`,
   `failed`, `activating`, `deactivating`, `unknown`, or `not-installed`;
   `actions` lists the available subset of `install`, `restart`, and `logs`;
-  `watched` reads persisted PanCode watches from `watched.json` (not a live
+  `watched` reads persisted watches from `watched.json` (not a live
   daemon query).
 - `panvoice install [flags] [--json]` — writes env/unit and configures systemd
   + Tailscale Serve; returns `dry_run` and verified `url` (`null` on dry-run or

@@ -231,6 +231,7 @@ class WatchHub:
         self._push = push
         self._rewatch_interval = float(os.environ.get("PANVOICE_REWATCH_SECS", "5"))
         self._watched_path = self._push.state_dir / "watched.json"
+        self._resuming: set[tuple[str | None, str]] = set()  # watched agent sessions a restart has yet to bring back
         self._watched: dict[tuple[str | None, str], float] = self._load_watched()
         # Pages handed to Web Push, by pageId, until they expire: a replayed page is acked, never pushed twice.
         # "heard" turns true once a call to that session has played the page to the end.
@@ -259,6 +260,7 @@ class WatchHub:
             return {}
         if not isinstance(raw, list):
             return {}
+        self._resuming = {(None, item["session"]) for item in raw if isinstance(item, dict) and item.get("resume") and isinstance(item.get("session"), str)}
         return {
             (_normalize_host(item.get("host")), item["session"]): (
                 float(item["watched_at"]) if isinstance(item.get("watched_at"), (int, float)) else 0.0
@@ -303,11 +305,10 @@ class WatchHub:
             self._save_pages()
 
     def _save_watched(self) -> None:
-        # ACP sessions die with the daemon, so only PanCode sessions are persisted for re-watching.
+        # A session PanVoice started comes back only if its agent resumes it, so its record says so.
         records = [
-            {"session": session, "host": host, "watched_at": watched_at}
+            {"session": session, "host": host, "watched_at": watched_at, **({"resume": True} if (host, session) in self._resuming or (host is None and acp.has_session(session)) else {})}
             for (host, session), watched_at in self._watched.items()
-            if not (host is None and acp.has_session(session))
         ]
         write_private_file(self._watched_path, json.dumps(records, indent=2).encode("utf-8"))
 
@@ -339,6 +340,16 @@ class WatchHub:
             }
         return result
 
+    async def restore_agents(self) -> None:
+        """Bring back the agent sessions that were live when the daemon stopped, and forget the ones that cannot be."""
+        await acp.restore_sessions()
+        for key in self._resuming:
+            if not acp.has_session(key[1]):
+                self._watched.pop(key, None)
+        if self._resuming:
+            self._resuming.clear()
+            self._save_watched()
+
     def start_rewatcher(self) -> None:
         if self._rewatch_task is None and not self._closing:
             self._rewatch_task = asyncio.create_task(self._rewatch_loop(), name="panvoice-rewatcher")
@@ -349,7 +360,7 @@ class WatchHub:
             await asyncio.sleep(self._rewatch_interval)
 
     async def rewatch_once(self) -> None:
-        candidates = [k for k in list(self._watched) if k not in self._entries and k not in self._rewatching]
+        candidates = [k for k in list(self._watched) if k not in self._entries and k not in self._rewatching and (k not in self._resuming or acp.has_session(k[1]))]
         if not candidates:
             return
         ready: list[tuple[str | None, str]] = []
@@ -671,9 +682,12 @@ def create_app() -> FastAPI:
         if not _parse_csv_env("PANVOICE_ALLOW") and not _dev_loopback_enabled():
             logger.warning("%s; refusing all requests", _NO_AUTH_DETAIL)
         hub.start_rewatcher()
+        restoring = asyncio.create_task(hub.restore_agents(), name="panvoice-restore")
         try:
             yield
         finally:
+            restoring.cancel()
+            await asyncio.gather(restoring, return_exceptions=True)
             # Stop active call pipelines before closing peer connections so input tracks are not read while dying.
             for task in list(call_tasks):
                 task.cancel()
