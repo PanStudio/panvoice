@@ -30,10 +30,10 @@ dependencies = [
 panvoice = "panvoice.cli:main"
 
 [project.urls]
-Homepage = "https://github.com/PanStudio/panvoice"
-Repository = "https://github.com/PanStudio/panvoice.git"
-Issues = "https://github.com/PanStudio/panvoice/issues"
-Releases = "https://github.com/PanStudio/panvoice/releases"
+Homepage = "https://github.com/panmorphic/panvoice"
+Repository = "https://github.com/panmorphic/panvoice.git"
+Issues = "https://github.com/panmorphic/panvoice/issues"
+Releases = "https://github.com/panmorphic/panvoice/releases"
 
 [build-system]
 requires = ["hatchling"]
