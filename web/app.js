@@ -508,12 +508,12 @@ function renderCall() {
       dom.heroCallBtn.setAttribute("aria-label", "Cancel call");
       dom.callSubtitle.textContent = "Negotiating WebRTC audio…";
     } else {
-      dom.heroCallLabel.textContent = c.muted ? "Muted" : "Live";
+      dom.heroCallLabel.textContent = c.reconnecting ? "Reconnecting" : c.muted ? "Muted" : "Live";
       dom.heroCallTimer.textContent = formatDuration(c.startedAt);
       dom.heroCallTimer.hidden = false;
       dom.heroCallBtn.setAttribute("aria-label", "Hang up call");
       const busy = { thinking: "is thinking", speaking: "is speaking" }[panos?.state];
-      dom.callSubtitle.textContent = c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
+      dom.callSubtitle.textContent = c.reconnecting ? "Connection lost. Waiting for the network…" : c.muted ? "Microphone muted" : busy ? `${panos.name} ${busy}` : panos ? "Listening" : "Connected";
     }
   }
 
