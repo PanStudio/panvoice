@@ -10,7 +10,7 @@ import re
 import secrets
 import socket
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -244,7 +244,7 @@ class WatchHub:
         self._approvals: dict[str, tuple[str | None, str]] = {}
         self._questions: dict[str, tuple[str | None, str]] = {}
         self._subscribers: set[asyncio.Queue[dict[str, Any] | None]] = set()
-        self._watch_lock = asyncio.Lock()
+        self._watch_locks: defaultdict[tuple[str | None, str], asyncio.Lock] = defaultdict(asyncio.Lock)  # one per session: opening a line can take long
         self._rewatching: set[tuple[str | None, str]] = set()
         self._rewatch_task: asyncio.Task[None] | None = None
         self._closing = False
@@ -399,7 +399,7 @@ class WatchHub:
         finally:
             self._rewatching.discard(key)
 
-        async with self._watch_lock:
+        async with self._watch_locks[key]:
             if self._closing or key in self._entries or key not in self._watched:
                 await line.close()
                 return
@@ -408,7 +408,7 @@ class WatchHub:
     async def watch(self, session: str, host: str | None = None) -> _WatchedEntry:
         norm_host = _normalize_host(host)
         key = (norm_host, session)
-        async with self._watch_lock:
+        async with self._watch_locks[key]:
             if (existing := self._entries.get(key)) is not None:
                 self._watched[key] = time.time()
                 self._save_watched()
@@ -417,7 +417,7 @@ class WatchHub:
             line = _make_line(session, norm_host, _pancode_bin())
             try:
                 manifest = await line.open()
-            except Exception:
+            except BaseException:  # a phone that gives up waiting cancels this
                 await line.close()
                 raise
 
@@ -429,7 +429,7 @@ class WatchHub:
     async def unwatch(self, session: str, host: str | None = None) -> None:
         """Forget a watched session: no more pushes, no re-attach, gone from the inbox."""
         key = (_normalize_host(host), session)
-        async with self._watch_lock:
+        async with self._watch_locks[key]:
             self._watched.pop(key, None)
             self._close_reasons.pop(key, None)
             self._save_watched()
