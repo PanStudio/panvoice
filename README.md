@@ -12,7 +12,8 @@ PanVoice is ears and mouth only: it runs no language model, so every answer
 you hear comes from the agent itself.
 
 PanVoice is a companion to [PanCode](https://github.com/panmorphic/pancode) and
-also drives Claude Code and Codex sessions over ACP.
+also drives Claude Code and Codex sessions over ACP, with early support for
+GitHub Copilot and Antigravity.
 
 - **Check in** on a long run without opening a laptop.
 - **Give direction** hands-free: "run the tests", "stop", "yes".
@@ -98,28 +99,33 @@ and a **Go to live sessions** button without loading ACP projects or history.
 - A watched session whose line closed stays listed until you tap **Reconnect**
   or **Forget** (**Stop watching**).
 
-### Claude Code and Codex (daemon-owned ACP)
+### Claude Code, Codex, Copilot and Antigravity (daemon-owned ACP)
 
-Install the ACP adapter for each agent you use and sign in to the agent itself:
+Install what each agent you use needs, and sign in to the agent itself:
 
 ```bash
 npm install -g @agentclientprotocol/claude-agent-acp   # Claude Code
 npm install -g @agentclientprotocol/codex-acp          # Codex
+npm install -g @github/copilot                         # GitHub Copilot
 ```
 
-Both adapters run on Node.js. The service finds the `node` that npm installed
+Antigravity needs only its own `agy` command. The npm packages run on Node.js. The service finds the `node` that npm installed
 them with, including one from a version manager such as nvm. If there is none,
 `panvoice status` lists `node` as missing.
 
-PanVoice cannot attach to an existing Claude Code or Codex terminal session. It
+PanVoice cannot attach to one of these agents already running in a terminal. It
 starts its own subprocesses from Inbox: pick an installed adapter and a git
 repository (up to two levels under `$HOME` or `PANVOICE_PROJECTS`), then start
 a new session or resume an earlier one when that adapter reports resumable
 history.
 
 - **Required approval modes**: PanVoice enforces `default` for Claude Code and
-  `read-only` for Codex on session start and aborts with `LineError` if the
-  adapter refuses the mode switch.
+  Antigravity, `read-only` for Codex and `agent` for Copilot on session start,
+  and aborts with `LineError` if the adapter refuses the mode switch.
+- **Early support**: Copilot and Antigravity start, answer, speak, ask for
+  approval and resume. Antigravity does not always ask before it edits a
+  project file, so watch what you ask it to change. In some sessions it does
+  not use the `speak` tool; the call then reads the start of its answer.
 - **Call**, **Reply**, and **Approve**: ACP lines implement the `Line`
   manifest `{say, brief, interrupt, decide}`. PanVoice gives daemon-started
   ACP sessions a `speak` tool via `panvoice mcp` so they can speak concise
@@ -144,7 +150,7 @@ heard it to the end. If you speak over the card, or anything else is said after
 it, PanVoice reads the card out again and takes your next answer. It then says
 what it approved or denied.
 
-**Claude Code and Codex.** A yes can approve:
+**Claude Code, Codex, Copilot and Antigravity.** A yes can approve:
 
 - shell commands PanVoice recognises in full: running tests, linters, type
   checks and builds, looking at git, and reading or searching project files. The
@@ -155,7 +161,11 @@ what it approved or denied.
 Files outside the project, web requests, the agent's own search tool, `.git`,
 and files likely to hold secrets, such as `.env` or a private key, need a tap.
 PanVoice judges those files by name, so a secret in an ordinary file is not
-noticed.
+noticed. Every Antigravity command needs a tap, because PanVoice does not read
+the form it sends them in.
+
+Speaking on the call needs no approval: PanVoice lets an agent use its own
+`speak` tool, once per request.
 
 **PanCode.** A yes can approve an edit to a project file or a dispatch. Shell
 commands need a tap, because PanCode sends only a shortened preview of them.
@@ -189,8 +199,8 @@ daemon state:
     (preserving SSH host). Stopping a watch clears pending cards for that
     session without ending the agent process.
   - **Voices**: pick one of ten Phonon voices per agent (PanCode `Russell`,
-    Claude Code `Hadley`, Codex `Miles` by default), stored in `voice.json` in
-    the state directory.
+    Claude Code `Hadley`, Codex `Miles`, Copilot `Harper`, Antigravity `Easton`
+    by default), stored in `voice.json` in the state directory.
 - **Background lifecycle**: hiding or closing the page (`visibilitychange`
   hidden / `pagehide`) closes the SSE stream, stops foreground polling and
   voice previews, and synchronously tears down any active call (mic tracks,

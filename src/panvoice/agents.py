@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+from typing import Any
+
+from panvoice.line import SPEAK_INSTRUCTION
 
 _ENV_SHEBANG_RE = re.compile(rb"#!\s*\S*/env\s+(?:-S\s+)?([^\s=]+)")
 
@@ -23,6 +28,8 @@ class AgentSpec:
     install_hint: str
     required_mode: str | None = None
     guidance: str = ""
+    env: Mapping[str, str] = field(default_factory=dict)  # set for the adapter unless the operator already set it
+    session_meta: Mapping[str, Any] = field(default_factory=dict)  # the adapter's own extension of session/new and resume
 
 
 AGENTS: tuple[AgentSpec, ...] = (
@@ -47,6 +54,7 @@ AGENTS: tuple[AgentSpec, ...] = (
         env_override="PANVOICE_ACP_CLAUDE",
         install_hint="npm install -g @agentclientprotocol/claude-agent-acp",
         required_mode="default",
+        session_meta={"claudeCode": {"options": {"allowedTools": ["mcp__panvoice__speak"]}}},  # speaking is never a permission prompt
     ),
     AgentSpec(
         id="codex",
@@ -58,6 +66,31 @@ AGENTS: tuple[AgentSpec, ...] = (
         env_override="PANVOICE_ACP_CODEX",
         install_hint="npm install -g @agentclientprotocol/codex-acp",
         required_mode="read-only",
+        env={"CODEX_CONFIG": json.dumps({"developer_instructions": SPEAK_INSTRUCTION})},  # codex-acp merges it into every session's config
+    ),
+    AgentSpec(
+        id="copilot",
+        name="GitHub Copilot",
+        call_name="Copilot",
+        mode="acp",
+        default_voice="Harper",
+        command=("copilot", "--acp"),
+        env_override="PANVOICE_ACP_COPILOT",
+        install_hint="npm install -g @github/copilot",
+        required_mode="https://agentclientprotocol.com/protocol/session-modes#agent",
+        guidance="Early support.",
+    ),
+    AgentSpec(
+        id="antigravity",
+        name="Antigravity",
+        call_name="Antigravity",
+        mode="acp",
+        default_voice="Easton",
+        command=("agy", "acp"),
+        env_override="PANVOICE_ACP_ANTIGRAVITY",
+        install_hint="install Antigravity's agy command",
+        required_mode="default",
+        guidance="Early support. Its commands always need a tap, and your Antigravity settings may let it edit files without asking.",
     ),
 )
 

@@ -17,6 +17,7 @@ import urllib.request
 from panvoice import __version__, control
 from panvoice.line import (
     SPEAK_INSTRUCTION,
+    SPEAK_TITLE,
     Answer,
     ApprovalClosed,
     ApprovalOpened,
@@ -38,7 +39,7 @@ _SPEAK_TOOL = {
     "name": "speak",
     "description": "Say this to the operator on their phone call: one or two short spoken sentences, first person, no code or paths.",
     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]},
-    "annotations": {"title": "Speak to the operator", "readOnlyHint": True, "openWorldHint": False},
+    "annotations": {"title": SPEAK_TITLE, "readOnlyHint": True, "openWorldHint": False},
 }
 
 
