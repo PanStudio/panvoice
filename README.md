@@ -39,7 +39,9 @@ panvoice install
 Tailscale login as the only allowed user, writes `panvoice.service` under
 `~/.config/systemd/user/`, runs `systemctl --user daemon-reload`,
 `enable panvoice.service`, and `restart panvoice.service`, publishes the port
-with `tailscale serve --bg`, and prints preflight findings.
+with `tailscale serve --bg`, and prints preflight findings. It uses HTTPS port
+443, or 8443 when another app such as the PanCode GUI already holds 443, and
+stops without changing anything when both are taken.
 
 - `--dry-run` previews planned file writes and service/Serve changes without
   modifying the unit, env file, or Tailscale Serve; it may still run read-only

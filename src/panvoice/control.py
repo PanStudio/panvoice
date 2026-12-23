@@ -26,6 +26,7 @@ from panvoice.push import default_state_dir, write_private_file
 _SCHEMA_VERSION = 1
 _UNIT = "panvoice.service"
 _DEFAULT_PORT = 8765
+_HTTPS_PORTS = (443, 8443)  # the two PanCode's GUI also picks from, in the same order
 _DEFAULT_LEMONADE_URL = "http://127.0.0.1:13305/api/v1"
 _WSL_TAILSCALE = Path("/mnt/c/Program Files/Tailscale/tailscale.exe")
 _TIMEOUT, _ACTION_TIMEOUT, _REACHABLE_TIMEOUT, _LOGS_LIMIT = 10.0, 15.0, 0.5, 50
@@ -112,23 +113,73 @@ def _tailscale_status(ts_bin: str) -> tuple[str | None, str | None]:
     return (login if isinstance(login, str) and login else None), (dns or None)
 
 
-def _verified_serve_url(ts_bin: str | None, port: int) -> str | None:
-    data = _run_json([ts_bin, "serve", "status", "--json"], "tailscale serve status") if ts_bin else None
-    web = data.get("Web") if data and isinstance(data.get("Web"), dict) else None
-    if not web:
+def _serve_config(ts_bin: str | None) -> dict[str, Any] | None:
+    """`tailscale serve status --json`: {} when nothing is published, None when it cannot be read."""
+    if not ts_bin:
         return None
-    targets = {f"http://{h}:{port}{s}" for h in ("127.0.0.1", "localhost", "[::1]") for s in ("", "/")}
+    rc, stdout, _err = _run([ts_bin, "serve", "status", "--json"], "tailscale serve status")
+    with suppress(ValueError):
+        if rc == 0 and isinstance(data := json.loads(stdout.strip() or "{}"), dict):
+            return data
+    return None
+
+
+def _root_proxy(cfg: Any) -> str | None:
+    root = cfg["Handlers"].get("/") if isinstance(cfg, dict) and isinstance(cfg.get("Handlers"), dict) else None
+    return root["Proxy"].strip() if isinstance(root, dict) and isinstance(root.get("Proxy"), str) else None
+
+
+def _proxies_daemon(cfg: Any, port: int) -> bool:
+    return _root_proxy(cfg) in {f"http://{h}:{port}{s}" for h in ("127.0.0.1", "localhost", "[::1]") for s in ("", "/")}
+
+
+def _verified_serve_url(serve: dict[str, Any] | None, port: int) -> str | None:
+    web = serve.get("Web") if serve and isinstance(serve.get("Web"), dict) else {}
     for host_port, cfg in web.items():
-        if not isinstance(host_port, str) or not isinstance(cfg, dict):
-            continue
         hp = host_port.strip()
         match = _HOST_PORT_RE.fullmatch(hp)
         if not match or ".." in hp or (match.group(1) and not (1 <= int(match.group(1)) <= 65535)):
             continue
-        root = cfg.get("Handlers").get("/") if isinstance(cfg.get("Handlers"), dict) else None
-        if isinstance(root, dict) and isinstance(root.get("Proxy"), str) and root["Proxy"].strip() in targets:
+        if _proxies_daemon(cfg, port):
             return f"https://{hp.removesuffix(':443')}"
     return None
+
+
+def _serve_listeners(serve: dict[str, Any], port: int) -> dict[int, str]:
+    """HTTPS ports another app holds, each with what it serves. Foreground sessions keep theirs under their own id."""
+    foreground = serve.get("Foreground") if isinstance(serve.get("Foreground"), dict) else {}
+    held: dict[int, str] = {}
+    for scope, persistent in ((serve, True), *((s, False) for s in foreground.values())):
+        if not isinstance(scope, dict):
+            continue
+        web = scope.get("Web") if isinstance(scope.get("Web"), dict) else {}
+        sites: dict[int, list[Any]] = {}
+        for host_port, cfg in web.items():
+            tail = host_port.rpartition(":")[2]
+            sites.setdefault(int(tail) if tail.isdigit() else 443, []).append(cfg)
+        tcp = scope.get("TCP") if isinstance(scope.get("TCP"), dict) else {}
+        for number in {*sites, *(int(k) for k in tcp if k.isdigit())}:
+            cfgs = sites.get(number, [])
+            # Only PanVoice's own persistent rule may be published over; anything else on the port is another app's.
+            if persistent and cfgs and all(_proxies_daemon(c, port) for c in cfgs):
+                continue
+            held[number] = next((p for c in cfgs if (p := _root_proxy(c))), "another listener")
+    return held
+
+
+def _serve_plan(ts_bin: str, port: int) -> tuple[list[str] | None, int, str]:
+    """The serve command to run, its HTTPS port and, when there is no command, why."""
+    if (serve := _serve_config(ts_bin)) is None:
+        return None, 0, "Could not read tailscale serve status; check that Tailscale is running and signed in."
+    held = _serve_listeners(serve, port)
+    # A rule PanVoice already has keeps its port, so the phone's installed app keeps its address.
+    url = _verified_serve_url(serve, port)
+    current = [int(url.rpartition(":")[2]) if url.count(":") > 1 else 443] if url else []
+    for https in dict.fromkeys((*current, *_HTTPS_PORTS)):
+        if https not in held:
+            return [ts_bin, "serve", "--bg", f"--https={https}", f"http://127.0.0.1:{port}"], https, ""
+    busy = " and ".join(f"{p} ({held[p]})" for p in _HTTPS_PORTS)
+    return None, 0, f"Tailscale HTTPS ports {busy} are held by other apps. Free one, then run panvoice install --force."
 
 
 def _unit_port(unit_path: Path) -> int:
@@ -199,7 +250,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         with suppress(OSError):
             with socket.create_connection(("127.0.0.1", port), timeout=_REACHABLE_TIMEOUT):
                 reachable = True
-    url = _verified_serve_url(ts_bin, port)
+    url = _verified_serve_url(_serve_config(ts_bin), port)
     ready = daemon == "active" and configured and reachable and url is not None
     actions = [a for a, ok in (("install", not unit_exists and bool(systemctl_bin and ts_bin)), ("restart", configured and bool(systemctl_bin)), ("logs", bool(journalctl_bin) and (unit_exists or daemon != "not-installed"))) if ok]
 
@@ -230,7 +281,10 @@ def cmd_status(args: argparse.Namespace) -> int:
         elif not ts_bin:
             reason, next_step = "Tailscale CLI is not available to verify the HTTPS Serve rule.", f"Install Tailscale and run tailscale serve --bg http://127.0.0.1:{port}."
         else:
-            reason, next_step = f"No verified Tailscale Serve root proxy for 127.0.0.1:{port}.", f"Run tailscale serve --bg http://127.0.0.1:{port}."
+            # A Tailscale found outside PATH, as on WSL, is named in full so the command can be pasted.
+            serve_cmd, _https, blocked = _serve_plan("tailscale" if shutil.which("tailscale") else ts_bin, port)
+            reason = f"No verified Tailscale Serve root proxy for 127.0.0.1:{port}."
+            next_step = f"Run {shlex.join(serve_cmd)}." if serve_cmd else blocked
 
     watched = _load_watched()
     flags = ", ".join(("configured" if configured else "unconfigured", "reachable" if reachable else "unreachable", "ready" if ready else "not ready"))
@@ -310,22 +364,22 @@ def cmd_install(args: argparse.Namespace) -> int:
         (["systemctl", "--user", "enable", _UNIT], f"systemctl --user enable {_UNIT}"),
         (["systemctl", "--user", "restart", _UNIT], f"systemctl --user restart {_UNIT}"),
     )
-    serve_cmd = [ts_bin or "tailscale", "serve", "--bg", f"http://127.0.0.1:{args.port}"]
+    serve_cmd, https, blocked = _serve_plan(ts_bin, args.port) if ts_bin and not args.no_serve else (None, 0, "tailscale not found")
+    if not args.no_serve and serve_cmd is None:
+        return fail(blocked)  # before anything is written, so a refused install changes nothing
     if dry_run:
         if json_mode:
             return _emit(True, True, dry_run=True, url=None)
         print(f"[dry-run] write {env_path} (0600)\n[dry-run] write {unit_path} (0644)")
-        for cmd in (() if args.no_start else tuple(c for c, _ in sys_cmds)) + (() if args.no_serve else (serve_cmd,)):
+        for cmd in (() if args.no_start else tuple(c for c, _ in sys_cmds)) + ((serve_cmd,) if serve_cmd else ()):
             print(f"[dry-run] run: {shlex.join(cmd)}")
         if not args.no_serve and dns_name:
-            print(f"[dry-run] url: https://{dns_name}")
+            print(f"[dry-run] url: https://{dns_name}{'' if https == 443 else f':{https}'}")
         _preflight()
         return 0
 
     if not args.no_start and not shutil.which("systemctl"):
         return fail("systemctl not found")
-    if not args.no_serve and not ts_bin:
-        return fail("tailscale not found")
     try:
         existing_env = env_path.read_text(encoding="utf-8", errors="replace") if _check_path(env_path) else ""
         env_updates = {"PANVOICE_ALLOW": login, "PATH": _install_path(os.environ.get("PATH", ""))}
@@ -347,10 +401,10 @@ def cmd_install(args: argparse.Namespace) -> int:
     if not json_mode:
         _preflight()
     url: str | None = None
-    if not args.no_serve:
+    if serve_cmd:
         if err := _run(serve_cmd, "tailscale serve", _ACTION_TIMEOUT)[2]:
             return fail(err)
-        url = _verified_serve_url(ts_bin, args.port)
+        url = _verified_serve_url(_serve_config(ts_bin), args.port)
         if not json_mode and url:
             print(f"Ready: {url}")
     return _emit(json_mode, True, dry_run=False, url=url)
