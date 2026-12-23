@@ -139,7 +139,7 @@ let pushWriteWaiters = [];
 function getMeta(sessionId) {
   let m = state.meta.get(sessionId);
   if (!m) {
-    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, watchError: "", sendError: "", watchPromise: null };
+    m = { watched: false, callable: false, watchedAt: 0, phase: "", watchBusy: false, notice: "", watchError: "", sendError: "", watchPromise: null };
     state.meta.set(sessionId, m);
   }
   return m;
@@ -482,7 +482,7 @@ function renderCall() {
   dom.callCard.innerHTML = panos?.card ? callCardHtml(panos.card) : "";
   dom.viewCall.toggleAttribute("data-has-card", Boolean(panos?.card));
   dom.callHints.hidden = !panos;
-  dom.callHints.innerHTML = panos ? `<span class="micro-label">You can say</span> ${escapeHtml(panos.hints)}` : "";
+  dom.callHints.innerHTML = panos ? `<span class="micro-label">You can say</span> ${escapeHtml(panos.hints)}${panos.notice ? `<br />${escapeHtml(panos.notice)}` : ""}` : "";
   dom.callSubtitle.dataset.state = panos && !c.muted ? panos.state : "";
 
   if (c.state === "idle") {
@@ -684,6 +684,7 @@ function renderInbox() {
                 </div>
                 ${closedWatched ? `<div class="inline-error">Line closed. Type /attach pair in that terminal to reconnect.</div>` : ""}
                 ${m?.watchError ? `<div class="inline-error">${escapeHtml(m.watchError)}</div>` : ""}
+                ${watching && m?.notice ? `<div class="micro-status">${escapeHtml(m.notice)}</div>` : ""}
                 <div class="session-actions">
                   ${acpAgent(s.id) ? `<button type="button" class="action-btn action-btn-end" data-end-session="${escapeHtml(s.id)}">End</button>` : ""}
                   ${closedWatched ? `<button type="button" class="action-btn action-btn-end" data-forget-session="${escapeHtml(s.id)}"${hostAttr}>Forget</button>` : ""}
@@ -736,7 +737,7 @@ function renderThread() {
   dom.threadWatchBtn.disabled = Boolean(m?.watchBusy);
   dom.threadCallBtn.disabled = closedWatched;
   dom.threadSendBtn.disabled = state.sending.has(sid);
-  const threadError = m?.sendError || m?.watchError || "";
+  const threadError = m?.sendError || m?.watchError || m?.notice || "";
   dom.threadError.textContent = threadError;
   dom.threadError.hidden = !threadError;
 
@@ -810,6 +811,7 @@ function handleEvent(ev) {
     m.watched = m.callable = true;
     m.watchError = "";
     if (!m.watchedAt) m.watchedAt = Date.now() / 1000;
+    if (typeof ev.notice === "string") m.notice = ev.notice;
   }
 
   const replayed =
@@ -879,6 +881,7 @@ async function refreshSessions() {
           if (typeof s.watched_at === "number") m.watchedAt = s.watched_at;
         }
         if (s.callable) m.callable = true;
+        m.notice = s.notice || "";
       }
     } catch (err) {
       state.sessionsError = err?.message || "Could not load sessions.";
