@@ -11,7 +11,7 @@ Everything runs at home. Speech is recognized and spoken on your own hardware.
 PanVoice is ears and mouth only: it runs no language model, so every answer
 you hear comes from the agent itself.
 
-PanVoice is a companion to [PanCode](https://github.com/PanStudio/pancode) and
+PanVoice is a companion to [PanCode](https://github.com/panmorphic/pancode) and
 also drives Claude Code and Codex sessions over ACP.
 
 - **Check in** on a long run without opening a laptop.
@@ -30,7 +30,7 @@ not verified targets. Speech runs on the CPU and the daemon holds about 1.3 GB
 of memory with its voices loaded.
 
 ```bash
-uv tool install --python 3.12 git+https://github.com/PanStudio/panvoice
+uv tool install --python 3.12 git+https://github.com/panmorphic/panvoice
 panvoice install
 # open the printed https://<machine>.<tailnet>.ts.net on your phone
 ```
