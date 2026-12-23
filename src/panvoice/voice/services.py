@@ -37,6 +37,9 @@ _LEMONADE_API_KEY = "lemonade"
 # Moonshine holds back its last ~300 ms until more audio arrives; 350 ms of silence flushes it.
 _SEGMENT_FLUSH = bytes(LEMONADE_STT_SAMPLE_RATE * 2 * 350 // 1000)
 _MOONSHINE_SILENCE_MS = 500
+# Moonshine decodes on one core; its default thread pool only fights the rest of the machine
+# (330 ms per flush against 113 ms on a busy 24-core host). Set on import, before any voice thread runs.
+os.environ.setdefault("MOONSHINE_ORT_SINGLE_THREAD", "1")
 
 def lemonade_realtime_url(http_url: str) -> str:
     """Derive Lemonade's /realtime WebSocket URL from its OpenAI-compatible HTTP base URL."""
@@ -197,9 +200,6 @@ def _keyterms(files: Sequence[str] = ()) -> list[str]:
 @cache
 def _moonshine():
     """The shared in-process Moonshine model: loaded once, then one stream per VAD segment."""
-    # Moonshine decodes on one core; its default thread pool only fights the rest of the machine
-    # (330 ms per flush against 113 ms on a busy 24-core host).
-    os.environ.setdefault("MOONSHINE_ORT_SINGLE_THREAD", "1")
     import moonshine_voice
     from moonshine_voice.transcriber import Transcriber
 
